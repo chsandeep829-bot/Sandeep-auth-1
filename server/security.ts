@@ -6,11 +6,12 @@ import net from 'node:net';
 export const ADMIN_ALLOWLIST_EMAIL = 'chsandeep829@gmail.com';
 export const OFFICIAL_DOMAIN = 'https://auth.s-d.us.ci';
 
-// Ephemeral fallback signing key when SESSION_SECRET is unset (never persisted to disk or hardcoded)
-const EPHEMERAL_FALLBACK_KEY = crypto.randomBytes(32).toString('hex');
+// Lazily create the local-development fallback key. Cloudflare Workers prohibit
+// random-number generation during module initialization.
+let ephemeralFallbackKey: string | undefined;
 
 function getSigningSecret(): string {
-  return process.env.SESSION_SECRET?.trim() || EPHEMERAL_FALLBACK_KEY;
+  return process.env.SESSION_SECRET?.trim() || (ephemeralFallbackKey ??= crypto.randomBytes(32).toString('hex'));
 }
 
 export function isAllowlistedAdminEmail(email: string): boolean {
