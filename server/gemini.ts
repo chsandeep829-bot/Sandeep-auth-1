@@ -1,9 +1,15 @@
 import { GoogleGenAI } from '@google/genai';
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured in server secrets.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
 
 const LOW_LATENCY_MODEL = 'gemini-3.5-flash-lite';
 
@@ -24,7 +30,7 @@ Never invent fake secrets or suggest storing private API keys in browser code.`;
     ? `Context:\n${params.context}\n\nQuestion:\n${params.prompt}`
     : params.prompt;
 
-  const interaction = await ai.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: LOW_LATENCY_MODEL,
     input,
     system_instruction: systemInstruction,
