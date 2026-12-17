@@ -23,7 +23,7 @@ const httpHandler = httpServerHandler({ port: 3000 });
 
 export default {
   ...httpHandler,
-  scheduled(_controller: ScheduledController, _env: unknown, ctx: ExecutionContext) {
+  scheduled(_controller: unknown, _env: unknown, ctx: { waitUntil(promise: Promise<unknown>): void }) {
     ctx.waitUntil(syncExpiredTrialAndAutoPay(getDb()));
   },
 };
