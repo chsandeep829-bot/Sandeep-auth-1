@@ -40,7 +40,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: bunx wrangler deploy --config wrangler.jsonc
+        run: bunx wrangler@4.44.0 deploy --config wrangler.jsonc
 
       - name: Configure Worker secrets
         env:
@@ -67,7 +67,7 @@ jobs:
               echo "::error::Missing required GitHub Actions secret: $name"
               exit 1
             fi
-            printf '%s' "$value" | bunx wrangler secret put "$name" --config wrangler.jsonc
+            printf '%s' "$value" | bunx wrangler@4.44.0 secret put "$name" --config wrangler.jsonc
           }
           put_secret SESSION_SECRET "$SESSION_SECRET"
           put_secret TURSO_DATABASE_URL "$TURSO_DATABASE_URL"
