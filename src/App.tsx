@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiRequest } from './lib/api';
 import { initGoogleWorkspaceAuth, signOutGoogleWorkspace } from './lib/firebaseGmail';
 import { PublicLayout } from './components/PublicLayout';
@@ -71,6 +71,7 @@ const ROUTE_SEO: Record<string, { title: string; description: string; noindex?: 
   '/forgot-password': { title: 'Reset Password — Sandeep Auth', description: 'Reset your Sandeep Auth password.', noindex: true },
   '/verify-email': { title: 'Verify Email — Sandeep Auth', description: 'Confirm your Sandeep Auth email address.', noindex: true },
   '/dashboard': { title: 'Developer Console — Sandeep Auth', description: 'Manage projects, API keys, and users.', noindex: true },
+  '/billing': { title: 'Billing & Subscriptions — Sandeep Auth', description: 'Manage subscriptions and verified UPI payments.', noindex: true },
   '/admin': { title: 'Platform Admin — Sandeep Auth', description: 'Sandeep Auth platform administration.', noindex: true },
 };
 
@@ -79,14 +80,42 @@ function normalizePath(pathname: string): string {
   return pathname || '/';
 }
 
+const REFRESH_STORAGE_KEY = 'sa_saved_refresh';
+
+function readSavedRefreshToken(): string | null {
+  try {
+    return window.localStorage.getItem(REFRESH_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedRefreshToken(token: string) {
+  try {
+    window.localStorage.setItem(REFRESH_STORAGE_KEY, token);
+  } catch {
+    // Ignore storage quota / restricted iframe errors; HttpOnly cookie remains active
+  }
+}
+
+function clearSavedRefreshToken() {
+  try {
+    window.localStorage.removeItem(REFRESH_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
 export default function App() {
   const [route, setRoute] = useState<string>(() => normalizePath(window.location.pathname));
   const [theme, setTheme] = useState<'light' | 'dark'>('dark');
 
-  // Session JWT and Gmail OAuth token are stored strictly in React memory (never localStorage)
+  // Access JWT and Gmail OAuth token stay strictly in React memory; rotating refresh token restores sessions across reloads
   const [account, setAccount] = useState<AccountInfo | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [gmailAccessToken, setGmailAccessToken] = useState<string | null>(null);
+  const [restoringSession, setRestoringSession] = useState<boolean>(true);
+  const authCompletedManuallyRef = useRef<boolean>(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -143,6 +172,73 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
+  // Restore saved session silently on initial app boot (HttpOnly cookie or saved rotating refresh token)
+  useEffect(() => {
+    let cancelled = false;
+    const savedRefresh = readSavedRefreshToken();
+    apiRequest<{
+      account: AccountInfo;
+      accessToken: string;
+      refreshToken: string;
+    }>('/api/account/refresh', {
+      method: 'POST',
+      body: savedRefresh ? { refreshToken: savedRefresh } : {},
+    })
+      .then((res) => {
+        if (cancelled || authCompletedManuallyRef.current) return;
+        setAccount(res.account);
+        setAccessToken(res.accessToken);
+        if (res.refreshToken) {
+          writeSavedRefreshToken(res.refreshToken);
+        }
+        const currentPath = normalizePath(window.location.pathname);
+        if (currentPath === '/login' || currentPath === '/register') {
+          window.history.replaceState({}, '', '/dashboard');
+          setRoute('/dashboard');
+        }
+      })
+      .catch(() => {
+        if (cancelled || authCompletedManuallyRef.current) return;
+        clearSavedRefreshToken();
+      })
+      .finally(() => {
+        if (!cancelled) setRestoringSession(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Silently rotate tokens every 45 minutes while active so session doesn't prompt again
+  useEffect(() => {
+    if (!accessToken) return;
+    const intervalId = window.setInterval(() => {
+      const savedRefresh = readSavedRefreshToken();
+      apiRequest<{
+        account: AccountInfo;
+        accessToken: string;
+        refreshToken: string;
+      }>('/api/account/refresh', {
+        method: 'POST',
+        body: savedRefresh ? { refreshToken: savedRefresh } : {},
+      })
+        .then((res) => {
+          setAccount(res.account);
+          setAccessToken(res.accessToken);
+          if (res.refreshToken) writeSavedRefreshToken(res.refreshToken);
+        })
+        .catch(() => {});
+    }, 45 * 60 * 1000);
+    return () => window.clearInterval(intervalId);
+  }, [accessToken]);
+
+  // Never ask already-signed-in users to log in again if they hit /login or /register
+  useEffect(() => {
+    if (account && accessToken && (route === '/login' || route === '/register')) {
+      navigate('/dashboard');
+    }
+  }, [account, accessToken, route, navigate]);
+
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
@@ -153,12 +249,25 @@ export default function App() {
       const res = await apiRequest<{ account: AccountInfo }>('/api/account/me', { token: accessToken });
       setAccount(res.account);
     } catch {
-      setAccount(null);
-      setAccessToken(null);
+      const savedRefresh = readSavedRefreshToken();
+      try {
+        const refreshed = await apiRequest<{ account: AccountInfo; accessToken: string; refreshToken: string }>(
+          '/api/account/refresh',
+          { method: 'POST', body: savedRefresh ? { refreshToken: savedRefresh } : {} }
+        );
+        setAccount(refreshed.account);
+        setAccessToken(refreshed.accessToken);
+        if (refreshed.refreshToken) writeSavedRefreshToken(refreshed.refreshToken);
+      } catch {
+        clearSavedRefreshToken();
+        setAccount(null);
+        setAccessToken(null);
+      }
     }
   }, [accessToken]);
 
   const handleLogout = useCallback(async () => {
+    clearSavedRefreshToken();
     if (accessToken) {
       await apiRequest('/api/account/logout', { method: 'POST', token: accessToken }).catch(() => {});
     }
@@ -175,18 +284,42 @@ export default function App() {
       accessToken: string;
       refreshToken: string;
       gmailAccessToken?: string | null;
+      rememberMe?: boolean;
     }) => {
+      authCompletedManuallyRef.current = true;
+      setRestoringSession(false);
       setAccount(params.account);
       setAccessToken(params.accessToken);
+      if (params.rememberMe === false) {
+        clearSavedRefreshToken();
+      } else if (params.refreshToken) {
+        writeSavedRefreshToken(params.refreshToken);
+      }
       if (params.gmailAccessToken) {
         setGmailAccessToken(params.gmailAccessToken);
+      }
+      const curPath = normalizePath(window.location.pathname);
+      if (curPath === '/login' || curPath === '/register' || curPath === '/forgot-password') {
+        const nextUrl = window.location.search.includes('tab=billing')
+          ? '/dashboard?tab=billing'
+          : '/dashboard';
+        window.history.pushState({}, '', nextUrl);
+        setRoute('/dashboard');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
       }
     },
     []
   );
 
-  // Authenticated Developer Console
-  if (route === '/dashboard') {
+  // Authenticated Developer Console (supports both /dashboard and /billing direct return URL)
+  if (route === '/dashboard' || route === '/billing') {
+    if (restoringSession) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 text-sm">
+          Restoring your Sandeep Auth session...
+        </div>
+      );
+    }
     if (!account || !accessToken) {
       return (
         <PublicLayout currentRoute="/login" navigate={navigate} account={null} theme={theme} toggleTheme={toggleTheme}>
@@ -205,12 +338,20 @@ export default function App() {
         navigate={navigate}
         theme={theme}
         toggleTheme={toggleTheme}
+        initialTab={route === '/billing' ? 'billing' : undefined}
       />
     );
   }
 
   // Authenticated Admin Console (server enforces ChSandeep829@gmail.com allowlist)
   if (route === '/admin') {
+    if (restoringSession) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 text-sm">
+          Restoring your Sandeep Auth session...
+        </div>
+      );
+    }
     if (!account || !accessToken) {
       return (
         <PublicLayout currentRoute="/login" navigate={navigate} account={null} theme={theme} toggleTheme={toggleTheme}>

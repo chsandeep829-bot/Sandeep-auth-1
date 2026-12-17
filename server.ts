@@ -11,7 +11,8 @@ import { createDashboardRouter } from './server/routes/dashboard.ts';
 import { createV1Router } from './server/routes/v1.ts';
 import { createAdminRouter } from './server/routes/admin.ts';
 import { createPublicRouter } from './server/routes/public.ts';
-import { createStripeWebhookHandler } from './server/routes/stripeWebhook.ts';
+import { createPaymentWebhookHandler } from './server/routes/upiWebhook.ts';
+import { syncExpiredTrialAndAutoPay } from './server/billingTrial.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,11 +24,13 @@ export async function createApp(customDbUrl?: string) {
   const app = express();
   app.set('trust proxy', 1);
 
-  // Security headers compatible with AI Studio preview iframe
+  // Security headers compatible with AI Studio preview iframe & Firebase Google OAuth popups
   app.use(
     helmet({
       contentSecurityPolicy: false,
       crossOriginEmbedderPolicy: false,
+      crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
       frameguard: false,
     })
   );
@@ -50,14 +53,21 @@ export async function createApp(customDbUrl?: string) {
         }
         return callback(null, false);
       },
-      credentials: false,
+      credentials: true,
       methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Sandeep-Key', 'X-User-Token'],
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-Sandeep-Key',
+        'X-User-Token',
+        'Idempotency-Key',
+        'X-Payment-Signature',
+      ],
     })
   );
 
-  // Verified Stripe webhook route must receive raw Buffer before express.json()
-  app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), createStripeWebhookHandler(db));
+  // Generic signed UPI payment webhook intake must receive raw UTF-8 Buffer before express.json()
+  app.post('/api/webhooks/payments', express.raw({ type: 'application/json' }), createPaymentWebhookHandler(db));
 
   // Request size limit (15 MB to permit up to 10 MB base64 file uploads)
   app.use(express.json({ limit: '15mb' }));
@@ -83,8 +93,14 @@ export async function createApp(customDbUrl?: string) {
 }
 
 async function startServer() {
-  const { app } = await createApp();
+  const { app, db } = await createApp();
   const PORT = Number(process.env.PORT || 3000);
+
+  // Periodically check for expired 3-day free trials and trigger UPI AutoPay renewals
+  syncExpiredTrialAndAutoPay(db).catch(() => {});
+  setInterval(() => {
+    syncExpiredTrialAndAutoPay(db).catch(() => {});
+  }, 5 * 60 * 1000);
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

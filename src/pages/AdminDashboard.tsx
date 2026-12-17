@@ -15,25 +15,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ account, accessT
   const [projects, setProjects] = useState<any[]>([]);
   const [events, setEvents] = useState<any[]>([]);
   const [settings, setSettings] = useState<any[]>([]);
+  const [upiOrders, setUpiOrders] = useState<any[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [regEnabled, setRegEnabled] = useState(true);
   const [rpm, setRpm] = useState(120);
 
   const loadAdmin = useCallback(async () => {
     setError(null);
     try {
-      const [ov, us, pr, ev, st] = await Promise.all([
+      const [ov, us, pr, ev, st, bil] = await Promise.all([
         apiRequest<{ stats: any }>('/api/admin/overview', { token: accessToken }),
         apiRequest<{ users: any[] }>('/api/admin/users', { token: accessToken }),
         apiRequest<{ projects: any[] }>('/api/admin/projects', { token: accessToken }),
         apiRequest<{ events: any[] }>('/api/admin/audit-events', { token: accessToken }),
         apiRequest<{ settings: any[] }>('/api/admin/settings', { token: accessToken }),
+        apiRequest<{ orders: any[] }>('/api/admin/billing/orders', { token: accessToken }),
       ]);
       setStats(ov.stats);
       setUsers(us.users);
       setProjects(pr.projects);
       setEvents(ev.events);
       setSettings(st.settings);
+      setUpiOrders(bil.orders);
 
       const regRow = st.settings.find((s) => s.key === 'registration_enabled');
       if (regRow) setRegEnabled(Boolean(JSON.parse(regRow.value_json).enabled));
@@ -83,6 +87,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ account, accessT
       </header>
 
       <main className="mx-auto max-w-7xl p-6 space-y-8">
+        {actionNotice && (
+          <div
+            className={`rounded-lg border px-4 py-3 text-sm ${
+              actionNotice.type === 'ok'
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300'
+            }`}
+          >
+            {actionNotice.text}
+          </div>
+        )}
         {stats && (
           <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
             {[
@@ -124,12 +139,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ account, accessT
             <button
               type="button"
               onClick={async () => {
-                await apiRequest('/api/admin/settings', {
-                  method: 'PATCH',
-                  token: accessToken,
-                  body: { registrationEnabled: regEnabled, requestsPerMinute: rpm },
-                });
-                await loadAdmin();
+                setActionNotice(null);
+                try {
+                  await apiRequest('/api/admin/settings', {
+                    method: 'PATCH',
+                    token: accessToken,
+                    body: { registrationEnabled: regEnabled, requestsPerMinute: rpm },
+                  });
+                  await loadAdmin();
+                  setActionNotice({ type: 'ok', text: 'Platform settings updated.' });
+                } catch (err) {
+                  setActionNotice({ type: 'err', text: err instanceof Error ? err.message : 'Failed to save settings.' });
+                }
               }}
               className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
             >
@@ -166,12 +187,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ account, accessT
                     <button
                       type="button"
                       onClick={async () => {
-                        await apiRequest(`/api/admin/users/${u.id}`, {
-                          method: 'PATCH',
-                          token: accessToken,
-                          body: { status: u.status === 'active' ? 'suspended' : 'active' },
-                        });
-                        await loadAdmin();
+                        setActionNotice(null);
+                        try {
+                          await apiRequest(`/api/admin/users/${u.id}`, {
+                            method: 'PATCH',
+                            token: accessToken,
+                            body: { status: u.status === 'active' ? 'suspended' : 'active' },
+                          });
+                          await loadAdmin();
+                        } catch (err) {
+                          setActionNotice({ type: 'err', text: err instanceof Error ? err.message : 'Failed to update account.' });
+                        }
                       }}
                       className="font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                     >
@@ -212,17 +238,127 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ account, accessT
                     <button
                       type="button"
                       onClick={async () => {
-                        await apiRequest(`/api/admin/projects/${p.id}`, {
-                          method: 'PATCH',
-                          token: accessToken,
-                          body: { status: p.status === 'active' ? 'paused' : 'active' },
-                        });
-                        await loadAdmin();
+                        setActionNotice(null);
+                        try {
+                          await apiRequest(`/api/admin/projects/${p.id}`, {
+                            method: 'PATCH',
+                            token: accessToken,
+                            body: { status: p.status === 'active' ? 'paused' : 'active' },
+                          });
+                          await loadAdmin();
+                        } catch (err) {
+                          setActionNotice({ type: 'err', text: err instanceof Error ? err.message : 'Failed to update project.' });
+                        }
                       }}
                       className="font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                     >
                       {p.status === 'active' ? 'Pause' : 'Activate'}
                     </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        {/* UPI Gateway Settlement Review Queue */}
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <span className="font-display font-bold text-base">
+              UPI Gateway Orders &amp; Settlement Verification
+            </span>
+            <span className="text-xs font-mono text-slate-500">
+              Webhook URL: {typeof window !== 'undefined' ? `${window.location.origin}/api/webhooks/payments` : '/api/webhooks/payments'}
+            </span>
+          </div>
+          <table className="w-full text-left text-sm">
+            <thead className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+              <tr>
+                <th className="p-4">Order Ref</th>
+                <th className="p-4">Account</th>
+                <th className="p-4">Plan</th>
+                <th className="p-4">Amount</th>
+                <th className="p-4">UTR / Txn ID</th>
+                <th className="p-4">Status</th>
+                <th className="p-4 text-right">Settlement Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+              {upiOrders.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="p-6 text-center text-slate-500">
+                    No UPI payment orders recorded yet.
+                  </td>
+                </tr>
+              )}
+              {upiOrders.map((ord) => (
+                <tr key={ord.id}>
+                  <td className="p-4 font-mono font-semibold">
+                    <div>{ord.order_ref}</div>
+                    {ord.gateway_order_ref && (
+                      <div className="text-[10px] font-normal text-slate-500">{ord.gateway_order_ref}</div>
+                    )}
+                  </td>
+                  <td className="p-4 font-mono">{ord.account_email}</td>
+                  <td className="p-4 capitalize">
+                    {ord.payment_type === 'custom_payment' ? (ord.description || 'Custom UPI Payment') : ord.plan_code}
+                  </td>
+                  <td className="p-4 font-mono tabular-nums">
+                    ₹{(ord.amount_minor / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </td>
+                  <td className="p-4 font-mono text-slate-600 dark:text-slate-300">{ord.transaction_id || '—'}</td>
+                  <td className="p-4 font-mono">{ord.status}</td>
+                  <td className="p-4 text-right space-x-3">
+                    {ord.status !== 'paid' && ord.status !== 'failed' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setActionNotice(null);
+                            try {
+                              await apiRequest(`/api/admin/billing/orders/${ord.id}/resolve`, {
+                                method: 'POST',
+                                token: accessToken,
+                                body: { action: 'approve' },
+                              });
+                              await loadAdmin();
+                              setActionNotice({
+                                type: 'ok',
+                                text:
+                                  ord.payment_type === 'custom_payment'
+                                    ? `Payment ${ord.order_ref} approved and settled.`
+                                    : `Order ${ord.order_ref} approved and subscription activated.`,
+                              });
+                            } catch (err) {
+                              setActionNotice({ type: 'err', text: err instanceof Error ? err.message : 'Failed to approve order.' });
+                            }
+                          }}
+                          className="font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                        >
+                          Approve Settlement
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setActionNotice(null);
+                            try {
+                              await apiRequest(`/api/admin/billing/orders/${ord.id}/resolve`, {
+                                method: 'POST',
+                                token: accessToken,
+                                body: { action: 'reject' },
+                              });
+                              await loadAdmin();
+                              setActionNotice({ type: 'ok', text: `Order ${ord.order_ref} marked failed.` });
+                            } catch (err) {
+                              setActionNotice({ type: 'err', text: err instanceof Error ? err.message : 'Failed to reject order.' });
+                            }
+                          }}
+                          className="font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          Reject
+                        </button>
+                      </>
+                    )}
                   </td>
                 </tr>
               ))}

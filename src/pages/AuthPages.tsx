@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { apiRequest } from '../lib/api';
-import { signInWithGoogleWorkspace } from '../lib/firebaseGmail';
+import { formatGoogleAuthError, signInWithGoogle } from '../lib/firebaseGmail';
 import { GoogleSignInButton } from '../components/GoogleSignInButton';
 import type { AccountInfo, AppRoute } from '../types';
 
@@ -11,12 +11,14 @@ interface AuthPageProps {
     accessToken: string;
     refreshToken: string;
     gmailAccessToken?: string | null;
+    rememberMe?: boolean;
   }) => void;
 }
 
 export const LoginPage: React.FC<AuthPageProps> = ({ navigate, onAuthenticated }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -31,14 +33,18 @@ export const LoginPage: React.FC<AuthPageProps> = ({ navigate, onAuthenticated }
         refreshToken: string;
       }>('/api/account/login', {
         method: 'POST',
-        body: { email, password },
+        body: { email, password, rememberMe },
       });
       onAuthenticated({
         account: res.account,
         accessToken: res.accessToken,
         refreshToken: res.refreshToken,
+        rememberMe,
       });
-      navigate('/dashboard');
+      const curPath = window.location.pathname.replace(/\/+$/, '') || '/';
+      if (curPath !== '/billing' && curPath !== '/dashboard') {
+        navigate('/dashboard');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed.');
     } finally {
@@ -50,24 +56,36 @@ export const LoginPage: React.FC<AuthPageProps> = ({ navigate, onAuthenticated }
     setBusy(true);
     setError(null);
     try {
-      const { accessToken: googleAccessToken } = await signInWithGoogleWorkspace();
+      const {
+        accessToken: googleAccessToken,
+        idToken: googleIdToken,
+        firebaseIdToken,
+      } = await signInWithGoogle();
       const res = await apiRequest<{
         account: AccountInfo;
         accessToken: string;
         refreshToken: string;
       }>('/api/account/google-auth', {
         method: 'POST',
-        body: { accessToken: googleAccessToken },
+        body: {
+          accessToken: googleAccessToken,
+          idToken: googleIdToken,
+          firebaseIdToken,
+          rememberMe,
+        },
       });
       onAuthenticated({
         account: res.account,
         accessToken: res.accessToken,
         refreshToken: res.refreshToken,
-        gmailAccessToken: googleAccessToken,
+        rememberMe,
       });
-      navigate('/dashboard');
+      const curPath = window.location.pathname.replace(/\/+$/, '') || '/';
+      if (curPath !== '/billing' && curPath !== '/dashboard') {
+        navigate('/dashboard');
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google sign-in was cancelled or blocked.');
+      setError(formatGoogleAuthError(err, 'login'));
     } finally {
       setBusy(false);
     }
@@ -124,6 +142,15 @@ export const LoginPage: React.FC<AuthPageProps> = ({ navigate, onAuthenticated }
             />
           </div>
 
+          <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={rememberMe}
+              onChange={(e) => setRememberMe(e.target.checked)}
+            />
+            <span>Keep me signed in on this device</span>
+          </label>
+
           {error && <div className="rounded-lg bg-red-500/10 p-3 text-xs text-red-600 dark:text-red-400">{error}</div>}
 
           <button
@@ -150,6 +177,7 @@ export const RegisterPage: React.FC<AuthPageProps> = ({ navigate, onAuthenticate
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [registeredDelivery, setRegisteredDelivery] = useState<{ delivered: boolean; error?: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -166,12 +194,13 @@ export const RegisterPage: React.FC<AuthPageProps> = ({ navigate, onAuthenticate
         emailDelivery?: { delivered: boolean; error?: string };
       }>('/api/account/register', {
         method: 'POST',
-        body: { name, email, password },
+        body: { name, email, password, rememberMe },
       });
       onAuthenticated({
         account: res.account,
         accessToken: res.accessToken,
         refreshToken: res.refreshToken,
+        rememberMe,
       });
       if (res.emailDelivery && !res.emailDelivery.delivered) {
         setRegisteredDelivery(res.emailDelivery);
@@ -189,24 +218,33 @@ export const RegisterPage: React.FC<AuthPageProps> = ({ navigate, onAuthenticate
     setBusy(true);
     setError(null);
     try {
-      const { accessToken: googleAccessToken } = await signInWithGoogleWorkspace();
+      const {
+        accessToken: googleAccessToken,
+        idToken: googleIdToken,
+        firebaseIdToken,
+      } = await signInWithGoogle();
       const res = await apiRequest<{
         account: AccountInfo;
         accessToken: string;
         refreshToken: string;
       }>('/api/account/google-auth', {
         method: 'POST',
-        body: { accessToken: googleAccessToken },
+        body: {
+          accessToken: googleAccessToken,
+          idToken: googleIdToken,
+          firebaseIdToken,
+          rememberMe,
+        },
       });
       onAuthenticated({
         account: res.account,
         accessToken: res.accessToken,
         refreshToken: res.refreshToken,
-        gmailAccessToken: googleAccessToken,
+        rememberMe,
       });
       navigate('/dashboard');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      setError(formatGoogleAuthError(err, 'login'));
     } finally {
       setBusy(false);
     }
@@ -227,7 +265,7 @@ export const RegisterPage: React.FC<AuthPageProps> = ({ navigate, onAuthenticate
           <div className="space-y-4 rounded-lg border border-blue-500/30 bg-blue-500/10 p-4 text-sm">
             <div className="font-semibold text-slate-900 dark:text-white">Account created — email delivery setup required</div>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              Your developer account is active, but no live outbound email provider was connected during registration. Open your console to connect Gmail Workspace or configure RESEND_API_KEY, then resend verification.
+              Your developer account is active. Open your console to connect Gmail Workspace, then resend verification.
             </p>
             <div className="flex gap-2">
               <button
@@ -288,6 +326,14 @@ export const RegisterPage: React.FC<AuthPageProps> = ({ navigate, onAuthenticate
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>
+              <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(e) => setRememberMe(e.target.checked)}
+                />
+                <span>Keep me signed in on this device</span>
+              </label>
               {error && <div className="rounded-lg bg-red-500/10 p-3 text-xs text-red-600 dark:text-red-400">{error}</div>}
               <button
                 type="submit"

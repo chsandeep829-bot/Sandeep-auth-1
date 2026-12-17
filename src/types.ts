@@ -15,6 +15,7 @@ export type AppRoute =
   | '/forgot-password'
   | '/verify-email'
   | '/dashboard'
+  | '/billing'
   | '/admin';
 
 export interface AccountInfo {
@@ -31,6 +32,7 @@ export interface SubscriptionPlan {
   name: string;
   audience: string;
   price_monthly_cents: number;
+  price_monthly_inr_paise?: number;
   project_limit: number;
   monthly_mau_limit: number;
   api_request_limit: number;

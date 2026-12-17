@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Client } from '@libsql/client';
 import { z } from 'zod';
 import { executeSql, queryAll, queryOne, withTransaction } from '../db.ts';
@@ -18,21 +20,82 @@ import { recordAuditEvent } from '../audit.ts';
 import { dispatchTransactionalEmail } from '../email.ts';
 import { requireAccountAuth } from '../middleware.ts';
 
+function loadFirebaseWebApiKey(): string | null {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: string };
+    return raw.apiKey || null;
+  } catch {
+    return null;
+  }
+}
+
 const registerSchema = z.object({
   email: z.string().email().max(254),
   password: z.string().min(8).max(128),
   name: z.string().min(2).max(100),
   gmailAccessToken: z.string().optional(),
+  rememberMe: z.boolean().optional(),
 });
 
 const loginSchema = z.object({
   email: z.string().email().max(254),
   password: z.string().min(1).max(128),
+  rememberMe: z.boolean().optional(),
 });
 
-const googleAuthSchema = z.object({
-  accessToken: z.string().min(10),
-});
+const googleAuthSchema = z
+  .object({
+    accessToken: z.string().min(10).optional(),
+    idToken: z.string().min(10).optional(),
+    firebaseIdToken: z.string().min(10).optional(),
+    rememberMe: z.boolean().optional(),
+  })
+  .refine((data) => Boolean(data.accessToken || data.idToken || data.firebaseIdToken), {
+    message: 'Google access token or ID token is required.',
+  });
+
+const REFRESH_COOKIE_NAME = 'sa_refresh';
+const SESSION_DURATION_MS = 30 * 24 * 3600 * 1000;
+
+function parseCookieHeader(cookieHeader?: string): Record<string, string> {
+  if (!cookieHeader) return {};
+  const out: Record<string, string> = {};
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function isHttpsRequest(req: import('express').Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || xfProto === 'https';
+}
+
+function setRefreshCookie(req: import('express').Request, res: import('express').Response, refreshToken: string) {
+  const securePart = isHttpsRequest(req) ? '; SameSite=None; Secure' : '; SameSite=Lax';
+  res.setHeader(
+    'Set-Cookie',
+    `${REFRESH_COOKIE_NAME}=${encodeURIComponent(refreshToken)}; Path=/api/account; HttpOnly; Max-Age=${Math.floor(SESSION_DURATION_MS / 1000)}${securePart}`
+  );
+}
+
+function clearRefreshCookie(req: import('express').Request, res: import('express').Response) {
+  const securePart = isHttpsRequest(req) ? '; SameSite=None; Secure' : '; SameSite=Lax';
+  res.setHeader(
+    'Set-Cookie',
+    `${REFRESH_COOKIE_NAME}=; Path=/api/account; HttpOnly; Max-Age=0${securePart}`
+  );
+}
 
 export function createAccountRouter(db: Client): Router {
   const router = Router();
@@ -56,7 +119,7 @@ export function createAccountRouter(db: Client): Router {
       3600
     );
     const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+    const expiresAt = new Date(Date.now() + SESSION_DURATION_MS).toISOString();
 
     await executeSql(
       db,
@@ -158,6 +221,9 @@ export function createAccountRouter(db: Client): Router {
     });
 
     const session = await issueAccountSession({ id: accountId, email, role }, req);
+    if (parsed.data.rememberMe !== false) {
+      setRefreshCookie(req, res, session.refreshToken);
+    }
 
     return res.status(201).json({
       account: {
@@ -207,6 +273,9 @@ export function createAccountRouter(db: Client): Router {
     ]);
 
     const session = await issueAccountSession({ id: account.id, email: account.email, role: effectiveRole }, req);
+    if (parsed.data.rememberMe !== false) {
+      setRefreshCookie(req, res, session.refreshToken);
+    }
 
     await recordAuditEvent(db, {
       accountId: account.id,
@@ -236,15 +305,62 @@ export function createAccountRouter(db: Client): Router {
       return res.status(400).json({ error: 'validation_error', message: 'Google access token is required.' });
     }
 
-    let googleProfile: { email?: string; email_verified?: boolean; name?: string };
+    let googleProfile: { email?: string; email_verified?: boolean | string; name?: string };
     try {
-      const resp = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-        headers: { Authorization: `Bearer ${parsed.data.accessToken}` },
-      });
-      if (!resp.ok) {
-        return res.status(401).json({ error: 'invalid_google_token', message: 'Failed to verify Google session token.' });
+      if (parsed.data.accessToken) {
+        const resp = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+          headers: { Authorization: `Bearer ${parsed.data.accessToken}` },
+        });
+        if (!resp.ok) {
+          return res.status(401).json({ error: 'invalid_google_token', message: 'Failed to verify Google session token.' });
+        }
+        googleProfile = (await resp.json()) as { email?: string; email_verified?: boolean; name?: string };
+      } else if (parsed.data.idToken) {
+        const resp = await fetch(
+          `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(parsed.data.idToken)}`
+        );
+        if (!resp.ok) {
+          return res.status(401).json({ error: 'invalid_google_token', message: 'Failed to verify Google ID token.' });
+        }
+        const info = (await resp.json()) as {
+          email?: string;
+          email_verified?: boolean | string;
+          name?: string;
+        };
+        googleProfile = {
+          email: info.email,
+          email_verified: info.email_verified === true || info.email_verified === 'true',
+          name: info.name,
+        };
+      } else {
+        const firebaseApiKey = loadFirebaseWebApiKey();
+        if (!firebaseApiKey) {
+          return res.status(503).json({ error: 'google_auth_unavailable', message: 'Firebase client configuration missing.' });
+        }
+        const resp = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idToken: parsed.data.firebaseIdToken }),
+          }
+        );
+        if (!resp.ok) {
+          return res.status(401).json({ error: 'invalid_google_token', message: 'Failed to verify Firebase Google token.' });
+        }
+        const lookup = (await resp.json()) as {
+          users?: Array<{ email?: string; emailVerified?: boolean; displayName?: string }>;
+        };
+        const u = lookup.users?.[0];
+        if (!u?.email) {
+          return res.status(401).json({ error: 'invalid_google_token', message: 'Firebase account lookup returned no user.' });
+        }
+        googleProfile = {
+          email: u.email,
+          email_verified: Boolean(u.emailVerified),
+          name: u.displayName,
+        };
       }
-      googleProfile = (await resp.json()) as { email?: string; email_verified?: boolean; name?: string };
     } catch {
       return res.status(502).json({ error: 'google_verification_failed', message: 'Could not reach Google identity endpoint.' });
     }
@@ -309,6 +425,9 @@ export function createAccountRouter(db: Client): Router {
     }
 
     const session = await issueAccountSession({ id: account.id, email: account.email, role }, req);
+    if (parsed.data.rememberMe !== false) {
+      setRefreshCookie(req, res, session.refreshToken);
+    }
 
     await recordAuditEvent(db, {
       accountId: account.id,
@@ -333,9 +452,11 @@ export function createAccountRouter(db: Client): Router {
   });
 
   router.post('/refresh', async (req, res) => {
-    const refreshToken = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken.trim() : '';
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const bodyToken = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken.trim() : '';
+    const refreshToken = bodyToken || cookies[REFRESH_COOKIE_NAME] || '';
     if (!refreshToken) {
-      return res.status(400).json({ error: 'validation_error', message: 'Refresh token is required.' });
+      return res.status(401).json({ error: 'no_refresh_token', message: 'Refresh token is required.' });
     }
     const session = await queryOne<{
       id: string;
@@ -346,14 +467,23 @@ export function createAccountRouter(db: Client): Router {
       sha256(refreshToken),
     ]);
     if (!session || session.revoked_at || new Date(session.expires_at).getTime() <= Date.now()) {
+      clearRefreshCookie(req, res);
       return res.status(401).json({ error: 'invalid_refresh_token', message: 'Refresh token is invalid or expired.' });
     }
-    const account = await queryOne<{ id: string; email: string; role: string; status: string }>(
+    const account = await queryOne<{
+      id: string;
+      email: string;
+      name: string;
+      role: string;
+      status: string;
+      email_verified: number;
+    }>(
       db,
-      `SELECT id, email, role, status FROM accounts WHERE id = ?`,
+      `SELECT id, email, name, role, status, email_verified FROM accounts WHERE id = ?`,
       [session.account_id]
     );
     if (!account || account.status !== 'active') {
+      clearRefreshCookie(req, res);
       return res.status(403).json({ error: 'account_unavailable', message: 'Account unavailable.' });
     }
     const effectiveRole = isAllowlistedAdminEmail(account.email) ? 'admin' : 'developer';
@@ -362,12 +492,26 @@ export function createAccountRouter(db: Client): Router {
       3600
     );
     const nextRefresh = generateOpaqueToken(36);
+    const nextExpiresAt = new Date(Date.now() + SESSION_DURATION_MS).toISOString();
     await executeSql(
       db,
-      `UPDATE account_sessions SET token_hash = ?, refresh_token_hash = ? WHERE id = ?`,
-      [sha256(nextAccessToken), sha256(nextRefresh), session.id]
+      `UPDATE account_sessions SET token_hash = ?, refresh_token_hash = ?, expires_at = ? WHERE id = ?`,
+      [sha256(nextAccessToken), sha256(nextRefresh), nextExpiresAt, session.id]
     );
-    return res.json({ accessToken: nextAccessToken, refreshToken: nextRefresh, sessionId: session.id });
+    setRefreshCookie(req, res, nextRefresh);
+    return res.json({
+      accessToken: nextAccessToken,
+      refreshToken: nextRefresh,
+      sessionId: session.id,
+      expiresAt: nextExpiresAt,
+      account: {
+        id: account.id,
+        email: account.email,
+        name: account.name,
+        role: effectiveRole,
+        emailVerified: Boolean(account.email_verified),
+      },
+    });
   });
 
   router.post('/verify-email', async (req, res) => {
@@ -488,6 +632,7 @@ export function createAccountRouter(db: Client): Router {
   router.post('/logout', async (req, res) => {
     const now = new Date().toISOString();
     await executeSql(db, `UPDATE account_sessions SET revoked_at = ? WHERE id = ?`, [now, req.account!.sessionId]);
+    clearRefreshCookie(req, res);
     await recordAuditEvent(db, {
       accountId: req.account!.id,
       actorEmail: req.account!.email,
@@ -740,6 +885,7 @@ export function createAccountRouter(db: Client): Router {
         [now, now, req.account!.id]
       );
     });
+    clearRefreshCookie(req, res);
     await recordAuditEvent(db, {
       accountId: req.account!.id,
       actorEmail: req.account!.email,

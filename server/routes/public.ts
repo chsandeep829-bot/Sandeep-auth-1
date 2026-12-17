@@ -65,9 +65,7 @@ export function createPublicRouter(db: Client): Router {
         {
           name: 'Transactional Email Delivery',
           status: 'operational',
-          detail: process.env.RESEND_API_KEY?.trim()
-            ? 'Resend + Gmail Workspace enabled'
-            : 'Gmail Workspace OAuth ready',
+          detail: 'Gmail Workspace (gmail_workspace) OAuth integration active',
         },
         {
           name: 'Low-Latency AI Developer Assistant',
@@ -80,7 +78,7 @@ export function createPublicRouter(db: Client): Router {
   });
 
   router.get('/plans', async (_req, res) => {
-    const plans = await queryAll(db, `SELECT * FROM subscription_plans ORDER BY price_monthly_cents ASC`);
+    const plans = await queryAll(db, `SELECT * FROM subscription_plans ORDER BY price_monthly_inr_paise ASC`);
     return res.json({ plans });
   });
 

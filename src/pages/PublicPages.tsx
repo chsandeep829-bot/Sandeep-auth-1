@@ -11,6 +11,7 @@ import {
   Webhook,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { GoldenPrimeLogo } from '../components/GoldenPrimeLogo';
 import type { AccountInfo, AppRoute, SubscriptionPlan } from '../types';
 
 interface PublicPageProps {
@@ -198,7 +199,7 @@ const session = await auth.login({
               <Mail className="h-5 w-5 text-blue-600 dark:text-blue-400" />
               <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">Branded Transactional Email</h3>
               <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Send welcome, verification, password reset, and security alert emails via connected Gmail Workspace or Resend with verified delivery logs.
+                Send welcome, verification, password reset, and security alert emails via your connected Gmail Workspace account with delivery logs.
               </p>
             </div>
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-6 space-y-2">
@@ -276,7 +277,7 @@ export const FeaturesPage: React.FC<PublicPageProps> = ({ navigate, account }) =
       num: '04',
       icon: Mail,
       title: 'Branded Email Verification & Resets',
-      desc: 'Single-use expiring verification and password-reset tokens delivered through your connected Gmail Workspace or Resend sender domain.',
+      desc: 'Single-use expiring verification and password-reset tokens dispatched via your connected Gmail Workspace.',
     },
     {
       num: '05',
@@ -367,7 +368,7 @@ export const PricingPage: React.FC<PublicPageProps> = ({ navigate, account }) =>
           Predictable pricing that scales with your user base
         </h1>
         <p className="text-base text-slate-600 dark:text-slate-300">
-          Every plan includes scrypt password security, scoped API keys, and audit logs. Upgrade or downgrade from your console.
+          Every plan includes scrypt password security, scoped API keys, and audit logs. Paid tiers include a 3-day free trial with optional UPI Auto-Pay.
         </p>
       </div>
 
@@ -378,29 +379,53 @@ export const PricingPage: React.FC<PublicPageProps> = ({ navigate, account }) =>
           ))}
         </div>
       ) : (
-        <div className="mt-10 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+        <div className="mt-10 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-5">
           {plans.map((plan) => {
             const features = JSON.parse(plan.features_json || '[]') as string[];
             const isPopular = plan.code === 'growth';
+            const isPrime1h = plan.code === 'prime_1h';
+            const isPaid = (plan.price_monthly_inr_paise ?? 0) > 0;
             return (
               <div
                 key={plan.id}
-                className={`rounded-xl border p-6 flex flex-col justify-between bg-white dark:bg-slate-900 ${
-                  isPopular
-                    ? 'border-blue-600 dark:border-blue-500 ring-1 ring-blue-600/20'
-                    : 'border-slate-200 dark:border-slate-800'
+                className={`rounded-xl border p-6 flex flex-col justify-between ${
+                  isPrime1h
+                    ? 'border-amber-400/80 dark:border-amber-500/70 bg-gradient-to-b from-amber-500/12 via-white to-white dark:from-amber-500/15 dark:via-slate-900 dark:to-slate-900 shadow-[0_0_24px_-10px_rgba(245,158,11,0.4)]'
+                    : isPopular
+                      ? 'border-blue-600 dark:border-blue-500 ring-1 ring-blue-600/20 bg-white dark:bg-slate-900'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
                 }`}
               >
                 <div className="space-y-4">
                   <div>
+                    {isPrime1h && (
+                      <div className="mb-1.5">
+                        <GoldenPrimeLogo size="md" showLabel />
+                      </div>
+                    )}
                     <div className="text-xs text-slate-500 dark:text-slate-400">{plan.audience}</div>
                     <h2 className="mt-1 font-display text-xl font-bold text-slate-900 dark:text-white">{plan.name}</h2>
                   </div>
-                  <div className="flex items-baseline gap-1">
-                    <span className="font-display text-3xl font-bold tabular-nums text-slate-900 dark:text-white">
-                      ${(plan.price_monthly_cents / 100).toFixed(0)}
-                    </span>
-                    <span className="text-sm text-slate-500 dark:text-slate-400">/ month</span>
+                  <div>
+                    <div className="flex items-baseline gap-1">
+                      <span className="font-display text-3xl font-bold tabular-nums text-slate-900 dark:text-white">
+                        ₹{(((plan.price_monthly_inr_paise ?? 0) || 0) / 100).toLocaleString('en-IN')}
+                      </span>
+                      <span className="text-sm text-slate-500 dark:text-slate-400">
+                        {isPrime1h ? '/ 1 hour' : '/ month'}
+                      </span>
+                    </div>
+                    {isPrime1h ? (
+                      <div className="mt-1 text-xs font-medium text-amber-600 dark:text-amber-400">
+                        1-hour Golden Prime pass · ₹1 UPI
+                      </div>
+                    ) : (
+                      isPaid && (
+                        <div className="mt-1 text-xs font-medium text-blue-600 dark:text-blue-400">
+                          3-day free trial · UPI Auto-Pay
+                        </div>
+                      )
+                    )}
                   </div>
 
                   <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-1.5 text-xs text-slate-600 dark:text-slate-300 tabular-nums">
@@ -441,7 +466,7 @@ export const PricingPage: React.FC<PublicPageProps> = ({ navigate, account }) =>
                       : 'border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
                   }`}
                 >
-                  {account ? 'Manage in Billing' : `Choose ${plan.name}`}
+                  {account ? 'Manage in Billing' : isPaid ? 'Start 3-Day Free Trial' : `Choose ${plan.name}`}
                 </button>
               </div>
             );
@@ -703,7 +728,7 @@ export const TermsPage: React.FC = () => (
       <div className="space-y-1.5">
         <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">2. Subscriptions, Billing & Refunds</h2>
         <p>
-          Paid subscriptions (Starter, Growth, Business) are billed monthly via Stripe Checkout and activate only upon verified webhook confirmation from Stripe. Downgrades to the Free plan take effect immediately from the Billing console. Billing disputes or refund requests within 14 days of an initial charge can be submitted via the Contact page.
+          Paid subscriptions (Starter, Growth, Business) offer a one-time 3-day free trial with optional UPI Auto-Pay renewal and are billed monthly in INR via UPI Gateway hosted checkout, activating only upon verified settlement confirmation. Downgrades or Auto-Pay cancellation take effect from the Billing console. Billing disputes or refund requests within 14 days of a verified payment can be submitted via the Contact page.
         </p>
       </div>
       <div className="space-y-1.5">
@@ -727,12 +752,14 @@ export const StatusPage: React.FC = () => {
     components: Array<{ name: string; status: string; detail: string }>;
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [statusError, setStatusError] = useState<string | null>(null);
 
   const loadStatus = () => {
     setLoading(true);
+    setStatusError(null);
     apiRequest<any>('/api/status')
       .then((res) => setStatusData(res))
-      .catch(() => {})
+      .catch((err) => setStatusError(err instanceof Error ? err.message : 'Unable to fetch system status.'))
       .finally(() => setLoading(false));
   };
 
@@ -756,7 +783,11 @@ export const StatusPage: React.FC = () => {
         </button>
       </div>
 
-      {loading || !statusData ? (
+      {statusError ? (
+        <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-6 text-sm text-red-600 dark:text-red-400">
+          {statusError}
+        </div>
+      ) : loading || !statusData ? (
         <div className="h-64 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 animate-pulse" />
       ) : (
         <div className="space-y-4">

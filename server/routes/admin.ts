@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import type { Client } from '@libsql/client';
 import { z } from 'zod';
-import { executeSql, queryAll, queryOne } from '../db.ts';
+import { executeSql, queryAll, queryOne, withTransaction } from '../db.ts';
 import { requireAccountAuth, requirePlatformAdmin } from '../middleware.ts';
 import { recordAuditEvent } from '../audit.ts';
-import { getClientIp, isAllowlistedAdminEmail } from '../security.ts';
+import { generateId, getClientIp, isAllowlistedAdminEmail } from '../security.ts';
+import { syncExpiredTrialAndAutoPay } from '../billingTrial.ts';
 
 export function createAdminRouter(db: Client): Router {
   const router = Router();
@@ -30,7 +31,7 @@ export function createAdminRouter(db: Client): Router {
     );
     const emails = await queryOne<{ total: number; sent: number }>(
       db,
-      `SELECT COUNT(*) as total, SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) as sent FROM email_delivery_logs`
+      `SELECT COUNT(*) as total, SUM(CASE WHEN status IN ('sent', 'queued') THEN 1 ELSE 0 END) as sent FROM email_delivery_logs`
     );
 
     return res.json({
@@ -198,6 +199,132 @@ export function createAdminRouter(db: Client): Router {
       metadata: parsed.data,
     });
     return res.json({ updated: true });
+  });
+
+  // UPI Gateway Order Review & Settlement Verification
+  router.get('/billing/orders', async (_req, res) => {
+    await syncExpiredTrialAndAutoPay(db);
+    const orders = await queryAll(
+      db,
+      `SELECT o.id, o.account_id, o.plan_code, o.payment_type, o.order_ref, o.gateway_order_id, o.gateway_order_ref, o.description, o.amount_minor, o.currency, o.status, o.is_autopay, o.mandate_ref, o.transaction_id, o.verified_by, o.verified_at, o.created_at, o.updated_at, a.email as account_email
+       FROM upi_payment_orders o
+       JOIN accounts a ON o.account_id = a.id
+       ORDER BY o.created_at DESC LIMIT 50`
+    );
+    const webhookEvents = await queryAll(
+      db,
+      `SELECT id, event_id, event_type, order_ref, amount_minor, currency, transaction_id, provider_code, recorded_status, created_at
+       FROM payment_webhook_events ORDER BY created_at DESC LIMIT 30`
+    );
+    return res.json({ orders, webhookEvents });
+  });
+
+  router.post('/billing/orders/:orderId/resolve', async (req, res) => {
+    const schema = z.object({
+      action: z.enum(['approve', 'reject']),
+      transactionId: z.string().max(160).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'validation_error', message: 'Action must be approve or reject.' });
+    }
+
+    const order = await queryOne<{
+      id: string;
+      account_id: string;
+      plan_code: string;
+      payment_type: string | null;
+      order_ref: string;
+      amount_minor: number;
+      currency: string;
+      status: string;
+      transaction_id: string | null;
+    }>(
+      db,
+      `SELECT id, account_id, plan_code, payment_type, order_ref, amount_minor, currency, status, transaction_id
+       FROM upi_payment_orders WHERE id = ?`,
+      [req.params.orderId]
+    );
+    if (!order) return res.status(404).json({ error: 'not_found', message: 'UPI order not found.' });
+    if (order.status === 'paid') {
+      return res.status(409).json({ error: 'already_paid', message: 'Order has already been settled and approved.' });
+    }
+
+    const now = new Date().toISOString();
+    const durationMs = order.plan_code === 'prime_1h' ? 60 * 60 * 1000 : 30 * 24 * 3600 * 1000;
+    const periodEnd = new Date(Date.now() + durationMs).toISOString();
+    const txId = parsed.data.transactionId?.trim() || order.transaction_id;
+
+    if (parsed.data.action === 'reject') {
+      await executeSql(
+        db,
+        `UPDATE upi_payment_orders SET status = 'failed', verified_by = ?, verified_at = ?, updated_at = ? WHERE id = ?`,
+        [req.account!.email, now, now, order.id]
+      );
+      await recordAuditEvent(db, {
+        accountId: order.account_id,
+        actorEmail: req.account!.email,
+        action: 'admin.upi_order_rejected',
+        resourceType: 'upi_payment_order',
+        resourceId: order.id,
+        ipAddress: getClientIp(req),
+        metadata: { orderRef: order.order_ref },
+      });
+      return res.json({ resolved: true, status: 'failed' });
+    }
+
+    const invoiceNumber = `INV-${order.order_ref}`;
+    const isCustomPayment = order.payment_type === 'custom_payment';
+    await withTransaction(db, async (tx) => {
+      await executeSql(
+        tx,
+        `UPDATE upi_payment_orders SET status = 'paid', transaction_id = COALESCE(?, transaction_id), verified_by = ?, verified_at = ?, updated_at = ? WHERE id = ?`,
+        [txId || null, req.account!.email, now, now, order.id]
+      );
+      if (!isCustomPayment) {
+        await executeSql(
+          tx,
+          `UPDATE subscriptions
+           SET plan_code = ?, status = 'active', is_trial = 0,
+               trial_used = CASE WHEN ? = 'prime_1h' THEN trial_used ELSE 1 END,
+               current_period_start = ?, current_period_end = ?, payment_provider = 'upi_gateway',
+               external_ref = ?, updated_at = ?
+           WHERE account_id = ?`,
+          [order.plan_code, order.plan_code, now, periodEnd, order.order_ref, now, order.account_id]
+        );
+      }
+      await executeSql(
+        tx,
+        `INSERT OR IGNORE INTO billing_history (id, account_id, plan_code, amount_cents, currency, status, invoice_number, created_at)
+         VALUES (?, ?, ?, ?, ?, 'paid', ?, ?)`,
+        [
+          generateId('bil'),
+          order.account_id,
+          isCustomPayment ? 'custom_payment' : order.plan_code,
+          order.amount_minor,
+          order.currency,
+          invoiceNumber,
+          now,
+        ]
+      );
+    });
+
+    await recordAuditEvent(db, {
+      accountId: order.account_id,
+      actorEmail: req.account!.email,
+      action: 'admin.upi_order_approved',
+      resourceType: 'upi_payment_order',
+      resourceId: order.id,
+      ipAddress: getClientIp(req),
+      metadata: {
+        orderRef: order.order_ref,
+        paymentType: order.payment_type || 'plan_upgrade',
+        planCode: order.plan_code,
+        amountMinor: order.amount_minor,
+      },
+    });
+
+    return res.json({ resolved: true, status: 'paid', planCode: order.plan_code });
   });
 
   return router;

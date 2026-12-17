@@ -26,6 +26,11 @@ function escapeHtml(input: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function sanitizeVar(input: string | undefined, fallback = '', maxLen = 4000): string {
+  const cleaned = (input ?? fallback).replace(/[\r\n]+/g, ' ').trim();
+  return cleaned.slice(0, maxLen);
+}
+
 export function renderEmailTemplate(
   template: EmailTemplateType,
   params: {
@@ -36,61 +41,73 @@ export function renderEmailTemplate(
     ipAddress?: string;
   }
 ): RenderedEmail {
-  const name = escapeHtml(params.recipientName || 'Developer');
-  const project = escapeHtml(params.projectName || 'Sandeep Auth');
-  const detail = escapeHtml(params.detail || '');
-  const ip = escapeHtml(params.ipAddress || 'Unknown IP');
-  const rawActionUrl = params.actionUrl && /^https?:\/\//i.test(params.actionUrl)
-    ? params.actionUrl
-    : OFFICIAL_DOMAIN;
+  const name = sanitizeVar(params.recipientName, 'Developer', 120);
+  const project = sanitizeVar(params.projectName, 'Sandeep Auth', 120);
+  const detail = sanitizeVar(params.detail, 'Account security notification', 1000);
+  const ip = sanitizeVar(params.ipAddress, 'Unknown IP', 80);
+  const rawActionUrl =
+    params.actionUrl && /^https?:\/\//i.test(params.actionUrl) ? params.actionUrl.trim() : OFFICIAL_DOMAIN;
+
+  const escName = escapeHtml(name);
+  const escProject = escapeHtml(project);
+  const escDetail = escapeHtml(detail);
+  const escIp = escapeHtml(ip);
   const safeUrl = escapeHtml(rawActionUrl);
 
-  const templates: Record<EmailTemplateType, { subject: string; heading: string; body: string; ctaLabel?: string }> = {
+  const specs: Record<
+    EmailTemplateType,
+    {
+      subject: string;
+      heading: string;
+      body: string;
+      ctaLabel: string;
+    }
+  > = {
     welcome: {
       subject: 'Welcome to Sandeep Auth — Your Developer Account is Ready',
-      heading: `Welcome to Sandeep Auth, ${name}`,
+      heading: `Welcome to Sandeep Auth, ${escName}`,
       body: `Your developer account on ${OFFICIAL_DOMAIN} is active. Create your first project, generate scoped API keys, and integrate authentication into your stack in minutes.`,
       ctaLabel: 'Open Developer Console',
     },
     verify_email: {
-      subject: 'Verify your email address — Sandeep Auth',
+      subject: `Verify your email address — ${project}`,
       heading: 'Confirm your email address',
-      body: `Hi ${name}, please verify your email address for ${project}. This single-use verification link expires in 30 minutes.`,
+      body: `Hi ${escName}, please verify your email address for ${escProject}. This single-use verification link expires in 30 minutes.`,
       ctaLabel: 'Verify Email Address',
     },
     reset_password: {
-      subject: 'Reset your password — Sandeep Auth',
+      subject: `Reset your password — ${project}`,
       heading: 'Password reset request',
-      body: `We received a request to reset the password for your ${project} account. This single-use link expires in 15 minutes. If you did not request this, ignore this email.`,
+      body: `Hi ${escName}, we received a request to reset the password for your ${escProject} account. This single-use link expires in 15 minutes.`,
       ctaLabel: 'Reset Password',
     },
     login_notification: {
       subject: 'New sign-in detected — Sandeep Auth',
       heading: 'New session started',
-      body: `A sign-in to your Sandeep Auth account occurred from ${ip}. ${detail ? `Context: ${detail}` : ''}`,
+      body: `Hi ${escName}, a sign-in to your Sandeep Auth account occurred from ${escIp}. Context: ${escDetail}`,
       ctaLabel: 'Review Active Sessions',
     },
     security_alert: {
-      subject: 'Security Alert — Sandeep Auth',
+      subject: `Security Alert — ${project}`,
       heading: 'Important security notification',
-      body: detail || 'A sensitive security configuration change (API key creation, revocation, or password update) occurred on your account.',
+      body: `Hi ${escName}, ${escDetail}`,
       ctaLabel: 'Review Audit Logs',
     },
     project_invitation: {
       subject: `You were invited to ${project} — Sandeep Auth`,
-      heading: `Collaborate on ${project}`,
-      body: `You have been invited to join ${project} on Sandeep Auth by Sandeep Developments.`,
+      heading: `Collaborate on ${escProject}`,
+      body: `Hi ${escName}, you have been invited to join ${escProject} on Sandeep Auth by Sandeep Developments.`,
       ctaLabel: 'Accept Invitation',
     },
     usage_notification: {
       subject: `Usage Notice for ${project} — Sandeep Auth`,
       heading: 'Monthly quota threshold notice',
-      body: detail || `Your project ${project} has reached 80% of its monthly authentication request allowance.`,
+      body: `Hi ${escName}, ${escDetail}`,
       ctaLabel: 'View Usage & Billing',
     },
   };
 
-  const t = templates[template];
+  const s = specs[template];
   const html = `<!doctype html>
 <html>
 <body style="margin:0;padding:32px 16px;background:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#e2e8f0;">
@@ -100,9 +117,9 @@ export function renderEmailTemplate(
       <span style="float:right;font-size:12px;color:#94a3b8;">Sandeep Developments</span>
     </div>
     <div style="padding:28px;">
-      <h1 style="margin:0 0 12px;font-size:20px;font-weight:700;color:#ffffff;">${t.heading}</h1>
-      <p style="margin:0 0 24px;font-size:15px;line-height:1.6;color:#cbd5e1;">${t.body}</p>
-      ${t.ctaLabel ? `<a href="${safeUrl}" style="display:inline-block;padding:12px 22px;background:#2563eb;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;border-radius:8px;">${t.ctaLabel}</a>` : ''}
+      <h1 style="margin:0 0 12px;font-size:20px;font-weight:700;color:#ffffff;">${s.heading}</h1>
+      <p style="margin:0 0 24px;font-size:15px;line-height:1.6;color:#cbd5e1;">${s.body}</p>
+      <a href="${safeUrl}" style="display:inline-block;padding:12px 22px;background:#2563eb;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;border-radius:8px;">${s.ctaLabel}</a>
     </div>
     <div style="padding:18px 28px;border-top:1px solid #334155;font-size:12px;color:#94a3b8;">
       Sent by Sandeep Auth · Sandeep Developments · ${OFFICIAL_DOMAIN}
@@ -111,9 +128,13 @@ export function renderEmailTemplate(
 </body>
 </html>`;
 
-  const text = `${t.heading}\n\n${t.body}\n\n${t.ctaLabel ? `${t.ctaLabel}: ${rawActionUrl}\n\n` : ''}-- Sandeep Auth by Sandeep Developments (${OFFICIAL_DOMAIN})`;
+  const text = `${s.heading}\n\n${s.body}\n\n${s.ctaLabel}: ${rawActionUrl}\n\n-- Sandeep Auth by Sandeep Developments (${OFFICIAL_DOMAIN})`;
 
-  return { subject: t.subject, html, text };
+  return {
+    subject: s.subject,
+    html,
+    text,
+  };
 }
 
 export async function dispatchTransactionalEmail(
@@ -132,7 +153,7 @@ export async function dispatchTransactionalEmail(
   }
 ): Promise<{
   delivered: boolean;
-  provider: string;
+  provider: 'gmail_workspace';
   status: 'sent' | 'failed' | 'unconfigured';
   messageId?: string;
   error?: string;
@@ -145,7 +166,6 @@ export async function dispatchTransactionalEmail(
     ipAddress: params.ipAddress,
   });
 
-  // 1. Try caller's connected Gmail Workspace OAuth token if provided
   if (params.gmailAccessToken) {
     try {
       const rawMime = [
@@ -206,66 +226,19 @@ export async function dispatchTransactionalEmail(
     }
   }
 
-  // 2. Try Resend if configured via RESEND_API_KEY
-  const resendKey = process.env.RESEND_API_KEY?.trim();
-  const resendFrom = process.env.RESEND_FROM_EMAIL?.trim() || 'Sandeep Auth <noreply@auth.s-d.us.ci>';
-  if (resendKey) {
-    let lastError = 'Unknown provider error';
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${resendKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            from: resendFrom,
-            to: [params.recipientEmail],
-            subject: rendered.subject,
-            html: rendered.html,
-            text: rendered.text,
-          }),
-        });
-        const data = (await res.json()) as { id?: string; message?: string };
-        if (res.ok && data.id) {
-          await logEmailDelivery(db, {
-            ...params,
-            subject: rendered.subject,
-            provider: 'resend',
-            status: 'sent',
-            providerMessageId: data.id,
-          });
-          return { delivered: true, provider: 'resend', status: 'sent', messageId: data.id };
-        }
-        lastError = data.message || `Resend returned HTTP ${res.status}`;
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : 'Network error';
-      }
-    }
-    await logEmailDelivery(db, {
-      ...params,
-      subject: rendered.subject,
-      provider: 'resend',
-      status: 'failed',
-      errorMessage: lastError,
-    });
-    return { delivered: false, provider: 'resend', status: 'failed', error: lastError };
-  }
-
-  // 3. No live email provider configured — truthfully record unconfigured status (never fake delivery)
+  // No active Gmail Workspace OAuth token supplied — record truthfully without simulating delivery
   await logEmailDelivery(db, {
     ...params,
     subject: rendered.subject,
-    provider: 'none_configured',
+    provider: 'gmail_workspace',
     status: 'unconfigured',
-    errorMessage: 'Connect Gmail Workspace or configure RESEND_API_KEY to dispatch live transactional emails.',
+    errorMessage: 'Connect Gmail Workspace (gmail_workspace) in the Console to send transactional emails.',
   });
   return {
     delivered: false,
-    provider: 'none_configured',
+    provider: 'gmail_workspace',
     status: 'unconfigured',
-    error: 'No live email provider is active. Connect Gmail in the console or set RESEND_API_KEY.',
+    error: 'Connect Gmail Workspace (gmail_workspace) to dispatch transactional emails.',
   };
 }
 
@@ -277,8 +250,8 @@ async function logEmailDelivery(
     recipientEmail: string;
     templateType: EmailTemplateType;
     subject: string;
-    provider: string;
-    status: 'sent' | 'failed' | 'queued' | 'unconfigured';
+    provider: 'gmail_workspace';
+    status: 'sent' | 'failed' | 'unconfigured';
     providerMessageId?: string;
     errorMessage?: string;
   }

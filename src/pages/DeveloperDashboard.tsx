@@ -28,9 +28,11 @@ import {
   Webhook,
   X,
 } from 'lucide-react';
+import { GoldenPrimeLogo } from '../components/GoldenPrimeLogo';
 import { apiRequest } from '../lib/api';
 import {
   fetchRecentGmailMessages,
+  formatGoogleAuthError,
   signInWithGoogleWorkspace,
   type GmailMessageSummary,
 } from '../lib/firebaseGmail';
@@ -62,6 +64,88 @@ interface DeveloperDashboardProps {
   navigate: (route: AppRoute) => void;
   theme: 'light' | 'dark';
   toggleTheme: () => void;
+  initialTab?: DashboardTab;
+}
+
+const PENDING_CHECKOUT_STORAGE_KEY = 'sa_pending_checkout_id';
+
+interface CompletedPaymentSummary {
+  id: string;
+  orderRef: string;
+  gatewayOrderRef?: string | null;
+  planCode: string;
+  planName: string;
+  paymentType?: string | null;
+  amountMinor: number;
+  transactionId?: string | null;
+  paidAt?: string | null;
+  periodEnd?: string | null;
+}
+
+function readPendingCheckoutStorage(): string | null {
+  try {
+    return window.localStorage.getItem(PENDING_CHECKOUT_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writePendingCheckoutStorage(orderId: string) {
+  try {
+    window.localStorage.setItem(PENDING_CHECKOUT_STORAGE_KEY, orderId);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const DISMISSED_PAID_STORAGE_KEY = 'sa_dismissed_paid_orders';
+
+function readDismissedPaidOrderIds(): string[] {
+  try {
+    const raw = window.sessionStorage.getItem(DISMISSED_PAID_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function addDismissedPaidOrderId(orderId: string) {
+  try {
+    const cur = readDismissedPaidOrderIds();
+    if (!cur.includes(orderId)) {
+      window.sessionStorage.setItem(DISMISSED_PAID_STORAGE_KEY, JSON.stringify([...cur.slice(-19), orderId]));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function clearPendingCheckoutStorage() {
+  try {
+    window.localStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function detectInitialTab(initialTab?: DashboardTab): DashboardTab {
+  if (initialTab) return initialTab;
+  if (typeof window === 'undefined') return 'overview';
+  if (window.location.pathname.replace(/\/+$/, '') === '/billing') return 'billing';
+  const params = new URLSearchParams(window.location.search);
+  const tabParam = (params.get('tab') || '').toLowerCase();
+  if (
+    tabParam === 'billing' ||
+    params.has('billing') ||
+    params.has('orderId') ||
+    params.has('orderRef') ||
+    params.has('gatewayOrderId') ||
+    Boolean(readPendingCheckoutStorage())
+  ) {
+    return 'billing';
+  }
+  return 'overview';
 }
 
 export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
@@ -74,8 +158,9 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
   navigate,
   theme,
   toggleTheme,
+  initialTab,
 }) => {
-  const [tab, setTab] = useState<DashboardTab>('overview');
+  const [tab, setTab] = useState<DashboardTab>(() => detectInitialTab(initialTab));
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -101,13 +186,37 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
   const [emailLogs, setEmailLogs] = useState<any[]>([]);
   const [gmailMessages, setGmailMessages] = useState<GmailMessageSummary[]>([]);
   const [gmailLoading, setGmailLoading] = useState(false);
+  const [gmailConnecting, setGmailConnecting] = useState(false);
   const [gmailError, setGmailError] = useState<string | null>(null);
   const [billing, setBilling] = useState<{
     plans: SubscriptionPlan[];
     current: any;
     history: any[];
-    stripeConfigured: boolean;
+    orders: any[];
+    upiConfigured: boolean;
+    gatewayMode: string;
+    trialEligible?: boolean;
+    trialDays?: number;
   } | null>(null);
+  const [trialUpiId, setTrialUpiId] = useState('');
+  const [utrByOrder, setUtrByOrder] = useState<Record<string, string>>({});
+  const [utrBusyOrderId, setUtrBusyOrderId] = useState<string | null>(null);
+  const [creatingPlanCode, setCreatingPlanCode] = useState<string | null>(null);
+  const [payNowError, setPayNowError] = useState<string | null>(null);
+  const [activeCheckout, setActiveCheckout] = useState<{
+    id: string;
+    orderRef: string;
+    gatewayOrderRef?: string | null;
+    amountMinor: number;
+    status: string;
+    checkoutUrl?: string | null;
+    upiIntentUrl?: string | null;
+    expiresAt?: string | null;
+    mode?: string | null;
+    description?: string | null;
+  } | null>(null);
+  const [completedPayment, setCompletedPayment] = useState<CompletedPaymentSummary | null>(null);
+  const [checkingPaymentStatus, setCheckingPaymentStatus] = useState(false);
   const [sessions, setSessions] = useState<any[]>([]);
   const [aiAuditSummary, setAiAuditSummary] = useState<{ text: string; latencyMs: number; model: string } | null>(null);
   const [aiSummaryBusy, setAiSummaryBusy] = useState(false);
@@ -159,6 +268,15 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
     setTimeout(() => setNotice(null), 5000);
   };
 
+  const safeParseList = (raw?: string | null): string[] => {
+    try {
+      const parsed = JSON.parse(raw || '[]');
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  };
+
   const loadOverviewAndProjects = useCallback(async () => {
     setLoadingProjects(true);
     try {
@@ -172,8 +290,8 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
         const first = pr.projects[0];
         setSelectedProjectId(first.id);
         setEditProjName(first.name);
-        setEditDomains(JSON.parse(first.allowed_domains_json || '[]').join(', '));
-        setEditRedirects(JSON.parse(first.redirect_urls_json || '[]').join(', '));
+        setEditDomains(safeParseList(first.allowed_domains_json).join(', '));
+        setEditRedirects(safeParseList(first.redirect_urls_json).join(', '));
       }
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'Failed to load dashboard.');
@@ -189,8 +307,8 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
   useEffect(() => {
     if (!selectedProject) return;
     setEditProjName(selectedProject.name);
-    setEditDomains(JSON.parse(selectedProject.allowed_domains_json || '[]').join(', '));
-    setEditRedirects(JSON.parse(selectedProject.redirect_urls_json || '[]').join(', '));
+    setEditDomains(safeParseList(selectedProject.allowed_domains_json).join(', '));
+    setEditRedirects(safeParseList(selectedProject.redirect_urls_json).join(', '));
   }, [selectedProject]);
 
   const loadProjectScopedData = useCallback(async () => {
@@ -228,29 +346,249 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
   }, [loadProjectScopedData]);
 
   useEffect(() => {
+    if (initialTab) {
+      setTab(initialTab);
+    }
+  }, [initialTab]);
+
+  const applySettledOrderBanner = useCallback(
+    async (ord: any, existingBilling?: any) => {
+      clearPendingCheckoutStorage();
+      setActiveCheckout(null);
+      setTab('billing');
+      const billingSnapshot =
+        existingBilling || (await apiRequest<any>('/api/dashboard/billing', { token: accessToken }));
+      setBilling(billingSnapshot);
+      const matchedPlan = (billingSnapshot?.plans || []).find((pl: any) => pl.code === ord.plan_code);
+      const fallbackName =
+        ord.plan_code === 'prime_1h'
+          ? 'Golden Prime (1 Hour)'
+          : ord.payment_type === 'custom_payment'
+            ? ord.description || 'UPI Gateway Payment'
+            : matchedPlan?.name || ord.plan_code;
+      setCompletedPayment({
+        id: ord.id,
+        orderRef: ord.order_ref,
+        gatewayOrderRef: ord.gateway_order_ref ?? null,
+        planCode: ord.plan_code,
+        planName: matchedPlan?.name || fallbackName,
+        paymentType: ord.payment_type ?? null,
+        amountMinor: ord.amount_minor,
+        transactionId: ord.transaction_id ?? null,
+        paidAt: ord.verified_at || ord.updated_at || new Date().toISOString(),
+        periodEnd: billingSnapshot?.current?.current_period_end ?? null,
+      });
+      await onAccountUpdated().catch(() => {});
+      flash(
+        'ok',
+        `Payment completed & verified for Order ${ord.order_ref} (₹${(ord.amount_minor / 100).toLocaleString('en-IN', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        })}).`
+      );
+    },
+    [accessToken, onAccountUpdated]
+  );
+
+  useEffect(() => {
     if (tab === 'analytics') {
       const qs = selectedProjectId ? `?projectId=${encodeURIComponent(selectedProjectId)}` : '';
       apiRequest<{ daily: any[]; byEndpoint: any[] }>(`/api/dashboard/analytics${qs}`, { token: accessToken })
         .then(setAnalytics)
-        .catch(() => {});
+        .catch((err) => flash('err', err instanceof Error ? err.message : 'Failed to load analytics.'));
     } else if (tab === 'audit') {
       apiRequest<{ logs: any[] }>('/api/dashboard/audit-logs', { token: accessToken })
         .then((r) => setAuditLogs(r.logs))
-        .catch(() => {});
+        .catch((err) => flash('err', err instanceof Error ? err.message : 'Failed to load audit logs.'));
     } else if (tab === 'email') {
       apiRequest<{ logs: any[] }>('/api/dashboard/email-logs', { token: accessToken })
         .then((r) => setEmailLogs(r.logs))
-        .catch(() => {});
+        .catch((err) => flash('err', err instanceof Error ? err.message : 'Failed to load email logs.'));
     } else if (tab === 'billing') {
-      apiRequest<any>('/api/dashboard/billing', { token: accessToken })
-        .then(setBilling)
-        .catch(() => {});
+      let cancelled = false;
+      (async () => {
+        try {
+          const params = new URLSearchParams(window.location.search);
+          const urlOrderId = params.get('orderId')?.trim() || '';
+          const urlOrderRef = (params.get('orderRef') || params.get('gatewayOrderId') || '').trim();
+          const storedOrderId = readPendingCheckoutStorage();
+
+          let settledOrder: any = null;
+          let resumedOrder: any = null;
+
+          if (urlOrderId) {
+            const st = await apiRequest<{ order: any }>(
+              `/api/dashboard/billing/orders/${encodeURIComponent(urlOrderId)}/status`,
+              { token: accessToken }
+            ).catch(() => null);
+            if (st?.order) {
+              if (st.order.status === 'paid') settledOrder = st.order;
+              else if (['pending', 'pending_verification', 'needs_review'].includes(st.order.status)) {
+                resumedOrder = st.order;
+              } else {
+                clearPendingCheckoutStorage();
+              }
+            }
+          } else if (urlOrderRef) {
+            const st = await apiRequest<{ order: any }>(
+              `/api/dashboard/billing/orders/by-ref/${encodeURIComponent(urlOrderRef)}/status`,
+              { token: accessToken }
+            ).catch(() => null);
+            if (st?.order) {
+              if (st.order.status === 'paid') settledOrder = st.order;
+              else if (['pending', 'pending_verification', 'needs_review'].includes(st.order.status)) {
+                resumedOrder = st.order;
+              } else {
+                clearPendingCheckoutStorage();
+              }
+            }
+          } else if (storedOrderId) {
+            const st = await apiRequest<{ order: any }>(
+              `/api/dashboard/billing/orders/${encodeURIComponent(storedOrderId)}/status`,
+              { token: accessToken }
+            ).catch(() => null);
+            if (st?.order) {
+              if (st.order.status === 'paid') settledOrder = st.order;
+              else if (['pending', 'pending_verification', 'needs_review'].includes(st.order.status)) {
+                resumedOrder = st.order;
+              } else {
+                clearPendingCheckoutStorage();
+              }
+            } else {
+              clearPendingCheckoutStorage();
+            }
+          }
+
+          const b = await apiRequest<any>('/api/dashboard/billing?sync=1', { token: accessToken });
+          if (cancelled) return;
+          setBilling(b);
+
+          const dismissedIds = readDismissedPaidOrderIds();
+          if (!settledOrder && b?.recentlySettledOrder && !dismissedIds.includes(b.recentlySettledOrder.id)) {
+            settledOrder = b.recentlySettledOrder;
+          }
+
+          if (settledOrder) {
+            await applySettledOrderBanner(settledOrder, b);
+          } else {
+            if (!resumedOrder && Array.isArray(b?.orders)) {
+              const twoHoursAgoMs = Date.now() - 2 * 60 * 60 * 1000;
+              resumedOrder =
+                b.orders.find(
+                  (o: any) =>
+                    ['pending', 'pending_verification', 'needs_review'].includes(o.status) &&
+                    new Date(o.created_at).getTime() >= twoHoursAgoMs
+                ) || null;
+            }
+            if (resumedOrder) {
+              writePendingCheckoutStorage(resumedOrder.id);
+              setActiveCheckout((prev) =>
+                prev && prev.id === resumedOrder.id
+                  ? { ...prev, status: resumedOrder.status, gatewayOrderRef: resumedOrder.gateway_order_ref }
+                  : {
+                      id: resumedOrder.id,
+                      orderRef: resumedOrder.order_ref,
+                      gatewayOrderRef: resumedOrder.gateway_order_ref ?? null,
+                      amountMinor: resumedOrder.amount_minor,
+                      status: resumedOrder.status,
+                      checkoutUrl: resumedOrder.checkout_url ?? null,
+                      upiIntentUrl: resumedOrder.upi_intent_url ?? null,
+                    }
+              );
+            }
+          }
+
+          if (
+            params.has('orderId') ||
+            params.has('orderRef') ||
+            params.has('gatewayOrderId') ||
+            params.has('status')
+          ) {
+            const targetPath =
+              window.location.pathname.replace(/\/+$/, '') === '/billing' ? '/billing' : '/dashboard?tab=billing';
+            window.history.replaceState({}, '', targetPath);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            flash('err', err instanceof Error ? err.message : 'Failed to load billing details.');
+          }
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
     } else if (tab === 'account') {
       apiRequest<{ sessions: any[] }>('/api/account/sessions', { token: accessToken })
         .then((r) => setSessions(r.sessions))
-        .catch(() => {});
+        .catch((err) => flash('err', err instanceof Error ? err.message : 'Failed to load active sessions.'));
     }
-  }, [tab, selectedProjectId, accessToken]);
+  }, [tab, selectedProjectId, accessToken, applySettledOrderBanner]);
+
+  // Automatic polling (every 2.5s) + tab focus / visibility sync while a checkout payment is awaiting confirmation
+  useEffect(() => {
+    const targetOrderId =
+      activeCheckout && ['pending', 'pending_verification', 'needs_review'].includes(activeCheckout.status)
+        ? activeCheckout.id
+        : null;
+    if (tab !== 'billing' || !targetOrderId) return;
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const checkNow = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        setCheckingPaymentStatus(true);
+        const st = await apiRequest<{ order: any }>(
+          `/api/dashboard/billing/orders/${encodeURIComponent(targetOrderId)}/status`,
+          { token: accessToken }
+        );
+        if (cancelled) return;
+        const ord = st.order;
+        if (ord.status === 'paid') {
+          await applySettledOrderBanner(ord);
+        } else if (ord.status === 'failed') {
+          clearPendingCheckoutStorage();
+          setActiveCheckout((prev) => (prev ? { ...prev, status: 'failed' } : null));
+          const b = await apiRequest<any>('/api/dashboard/billing', { token: accessToken });
+          if (!cancelled) setBilling(b);
+          flash('err', `Payment order ${ord.order_ref} expired or failed. Please try again.`);
+        } else {
+          setActiveCheckout((prev) =>
+            prev && prev.id === ord.id
+              ? {
+                  ...prev,
+                  status: ord.status,
+                  gatewayOrderRef: ord.gateway_order_ref ?? prev.gatewayOrderRef,
+                }
+              : prev
+          );
+        }
+      } catch {
+        // Keep silent on background poll errors; manual refresh stays available
+      } finally {
+        if (!cancelled) setCheckingPaymentStatus(false);
+        inFlight = false;
+      }
+    };
+
+    const intervalId = window.setInterval(checkNow, 2500);
+    const onFocusOrVisible = () => {
+      if (!document.hidden) {
+        void checkNow();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [tab, activeCheckout?.id, activeCheckout?.status, accessToken, applySettledOrderBanner]);
 
   const loadGmailInbox = useCallback(async () => {
     if (!gmailAccessToken) return;
@@ -775,15 +1113,20 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                           destructive: true,
                           requireTypedText: selectedProject.name,
                           action: async () => {
-                            await apiRequest(`/api/dashboard/projects/${selectedProject.id}`, {
-                              method: 'DELETE',
-                              token: accessToken,
-                              body: { confirmation: selectedProject.name },
-                            });
-                            setConfirmState(null);
-                            setSelectedProjectId('');
-                            await loadOverviewAndProjects();
-                            flash('ok', 'Project deleted.');
+                            try {
+                              await apiRequest(`/api/dashboard/projects/${selectedProject.id}`, {
+                                method: 'DELETE',
+                                token: accessToken,
+                                body: { confirmation: selectedProject.name },
+                              });
+                              setConfirmState(null);
+                              setSelectedProjectId('');
+                              await loadOverviewAndProjects();
+                              flash('ok', 'Project deleted.');
+                            } catch (err) {
+                              setConfirmState(null);
+                              flash('err', err instanceof Error ? err.message : 'Failed to delete project.');
+                            }
                           },
                         })
                       }
@@ -928,13 +1271,17 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                                   <button
                                     type="button"
                                     onClick={async () => {
-                                      const res = await apiRequest<{ secretKey: string }>(
-                                        `/api/dashboard/projects/${selectedProject.id}/keys/${k.id}/rotate`,
-                                        { method: 'POST', token: accessToken }
-                                      );
-                                      setRevealedSecret(res.secretKey);
-                                      await loadProjectScopedData();
-                                      flash('ok', 'Key rotated and previous key revoked.');
+                                      try {
+                                        const res = await apiRequest<{ secretKey: string }>(
+                                          `/api/dashboard/projects/${selectedProject.id}/keys/${k.id}/rotate`,
+                                          { method: 'POST', token: accessToken }
+                                        );
+                                        setRevealedSecret(res.secretKey);
+                                        await loadProjectScopedData();
+                                        flash('ok', 'Key rotated and previous key revoked.');
+                                      } catch (err) {
+                                        flash('err', err instanceof Error ? err.message : 'Failed to rotate API key.');
+                                      }
                                     }}
                                     className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                                   >
@@ -950,13 +1297,18 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                                         confirmLabel: 'Revoke Key',
                                         destructive: true,
                                         action: async () => {
-                                          await apiRequest(
-                                            `/api/dashboard/projects/${selectedProject.id}/keys/${k.id}`,
-                                            { method: 'DELETE', token: accessToken }
-                                          );
-                                          setConfirmState(null);
-                                          await loadProjectScopedData();
-                                          flash('ok', 'API key revoked.');
+                                          try {
+                                            await apiRequest(
+                                              `/api/dashboard/projects/${selectedProject.id}/keys/${k.id}`,
+                                              { method: 'DELETE', token: accessToken }
+                                            );
+                                            setConfirmState(null);
+                                            await loadProjectScopedData();
+                                            flash('ok', 'API key revoked.');
+                                          } catch (err) {
+                                            setConfirmState(null);
+                                            flash('err', err instanceof Error ? err.message : 'Failed to revoke API key.');
+                                          }
                                         },
                                       })
                                     }
@@ -1027,12 +1379,16 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiRequest(`/api/dashboard/projects/${selectedProjectId}/users/${u.id}`, {
-                                method: 'PATCH',
-                                token: accessToken,
-                                body: { status: u.status === 'active' ? 'disabled' : 'active' },
-                              });
-                              await loadProjectScopedData();
+                              try {
+                                await apiRequest(`/api/dashboard/projects/${selectedProjectId}/users/${u.id}`, {
+                                  method: 'PATCH',
+                                  token: accessToken,
+                                  body: { status: u.status === 'active' ? 'disabled' : 'active' },
+                                });
+                                await loadProjectScopedData();
+                              } catch (err) {
+                                flash('err', err instanceof Error ? err.message : 'Failed to update user status.');
+                              }
                             }}
                             className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                           >
@@ -1048,12 +1404,18 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                                 confirmLabel: 'Remove User',
                                 destructive: true,
                                 action: async () => {
-                                  await apiRequest(`/api/dashboard/projects/${selectedProjectId}/users/${u.id}`, {
-                                    method: 'DELETE',
-                                    token: accessToken,
-                                  });
-                                  setConfirmState(null);
-                                  await loadProjectScopedData();
+                                  try {
+                                    await apiRequest(`/api/dashboard/projects/${selectedProjectId}/users/${u.id}`, {
+                                      method: 'DELETE',
+                                      token: accessToken,
+                                    });
+                                    setConfirmState(null);
+                                    await loadProjectScopedData();
+                                    flash('ok', 'User removed.');
+                                  } catch (err) {
+                                    setConfirmState(null);
+                                    flash('err', err instanceof Error ? err.message : 'Failed to remove user.');
+                                  }
                                 },
                               })
                             }
@@ -1084,11 +1446,15 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                   <button
                     type="button"
                     onClick={async () => {
-                      const res = await apiRequest('/api/dashboard/storage/test-b2', {
-                        method: 'POST',
-                        token: accessToken,
-                      });
-                      setB2TestResult(res);
+                      try {
+                        const res = await apiRequest('/api/dashboard/storage/test-b2', {
+                          method: 'POST',
+                          token: accessToken,
+                        });
+                        setB2TestResult(res);
+                      } catch (err) {
+                        flash('err', err instanceof Error ? err.message : 'B2 connectivity check failed.');
+                      }
                     }}
                     className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                   >
@@ -1165,12 +1531,18 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                                 confirmLabel: 'Delete File',
                                 destructive: true,
                                 action: async () => {
-                                  await apiRequest(`/api/dashboard/projects/${selectedProjectId}/files/${f.id}`, {
-                                    method: 'DELETE',
-                                    token: accessToken,
-                                  });
-                                  setConfirmState(null);
-                                  await loadProjectScopedData();
+                                  try {
+                                    await apiRequest(`/api/dashboard/projects/${selectedProjectId}/files/${f.id}`, {
+                                      method: 'DELETE',
+                                      token: accessToken,
+                                    });
+                                    setConfirmState(null);
+                                    await loadProjectScopedData();
+                                    flash('ok', 'File deleted.');
+                                  } catch (err) {
+                                    setConfirmState(null);
+                                    flash('err', err instanceof Error ? err.message : 'Failed to delete file.');
+                                  }
                                 },
                               })
                             }
@@ -1323,12 +1695,16 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiRequest(`/api/dashboard/projects/${selectedProjectId}/webhooks/${w.id}/test`, {
-                            method: 'POST',
-                            token: accessToken,
-                          });
-                          await loadProjectScopedData();
-                          flash('ok', 'Test webhook delivery recorded.');
+                          try {
+                            await apiRequest(`/api/dashboard/projects/${selectedProjectId}/webhooks/${w.id}/test`, {
+                              method: 'POST',
+                              token: accessToken,
+                            });
+                            await loadProjectScopedData();
+                            flash('ok', 'Test webhook delivery recorded.');
+                          } catch (err) {
+                            flash('err', err instanceof Error ? err.message : 'Webhook test failed.');
+                          }
                         }}
                         className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                       >
@@ -1337,11 +1713,16 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiRequest(`/api/dashboard/projects/${selectedProjectId}/webhooks/${w.id}`, {
-                            method: 'DELETE',
-                            token: accessToken,
-                          });
-                          await loadProjectScopedData();
+                          try {
+                            await apiRequest(`/api/dashboard/projects/${selectedProjectId}/webhooks/${w.id}`, {
+                              method: 'DELETE',
+                              token: accessToken,
+                            });
+                            await loadProjectScopedData();
+                            flash('ok', 'Webhook revoked.');
+                          } catch (err) {
+                            flash('err', err instanceof Error ? err.message : 'Failed to revoke webhook.');
+                          }
                         }}
                         className="text-xs font-medium text-red-600 dark:text-red-400 hover:underline cursor-pointer"
                       >
@@ -1425,9 +1806,9 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div>
-                    <h2 className="font-display text-base font-bold">Gmail Workspace Transactional Delivery</h2>
+                    <h2 className="font-display text-base font-bold">Gmail Workspace Delivery</h2>
                     <p className="text-xs text-slate-500 mt-1">
-                      Connect your Google account with permission to send branded Sandeep Auth emails and view live Gmail messages.
+                      Connect your Google account via Gmail Workspace OAuth to dispatch transactional verification emails and inspect live delivery logs.
                     </p>
                   </div>
                   {gmailAccessToken ? (
@@ -1442,14 +1823,21 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                   ) : (
                     <div className="w-full sm:w-64">
                       <GoogleSignInButton
-                        label="Connect Gmail via Google"
+                        label={gmailConnecting ? 'Connecting Gmail...' : 'Connect Gmail via Google'}
+                        disabled={gmailConnecting}
                         onClick={async () => {
+                          setGmailConnecting(true);
+                          setGmailError(null);
                           try {
-                            const res = await signInWithGoogleWorkspace();
+                            const res = await signInWithGoogleWorkspace(account.email);
                             onSetGmailToken(res.accessToken);
                             flash('ok', 'Gmail connected for this session.');
                           } catch (err) {
-                            flash('err', err instanceof Error ? err.message : 'Google connection cancelled.');
+                            const msg = formatGoogleAuthError(err, 'gmail');
+                            setGmailError(msg);
+                            flash('err', msg);
+                          } finally {
+                            setGmailConnecting(false);
                           }
                         }}
                       />
@@ -1518,26 +1906,31 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                       }.`,
                       confirmLabel: 'Send Email',
                       action: async () => {
-                        const res = await apiRequest<{ delivered: boolean; provider: string; error?: string }>(
-                          '/api/dashboard/email/send-test',
-                          {
-                            method: 'POST',
-                            token: accessToken,
-                            body: {
-                              recipientEmail: emailRecipient,
-                              templateType: emailTemplate,
-                              projectName: selectedProject?.name,
-                              gmailAccessToken: gmailAccessToken || undefined,
-                            },
+                        try {
+                          const res = await apiRequest<{ delivered: boolean; provider: string; error?: string }>(
+                            '/api/dashboard/email/send-test',
+                            {
+                              method: 'POST',
+                              token: accessToken,
+                              body: {
+                                recipientEmail: emailRecipient,
+                                templateType: emailTemplate,
+                                projectName: selectedProject?.name,
+                                gmailAccessToken: gmailAccessToken || undefined,
+                              },
+                            }
+                          );
+                          setConfirmState(null);
+                          const logsRes = await apiRequest<{ logs: any[] }>('/api/dashboard/email-logs', { token: accessToken });
+                          setEmailLogs(logsRes.logs);
+                          if (res.delivered) {
+                            flash('ok', `Email sent via ${res.provider}.`);
+                          } else {
+                            flash('err', res.error || 'Email provider not configured.');
                           }
-                        );
-                        setConfirmState(null);
-                        const logsRes = await apiRequest<{ logs: any[] }>('/api/dashboard/email-logs', { token: accessToken });
-                        setEmailLogs(logsRes.logs);
-                        if (res.delivered) {
-                          flash('ok', `Email sent via ${res.provider}.`);
-                        } else {
-                          flash('err', res.error || 'Email provider not configured.');
+                        } catch (err) {
+                          setConfirmState(null);
+                          flash('err', err instanceof Error ? err.message : 'Failed to send test email.');
                         }
                       },
                     })
@@ -1601,70 +1994,692 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
             </div>
           )}
 
-          {/* BILLING TAB */}
+          {/* BILLING TAB (UPI Gateway + 3-Day Free Trial + Required Auto-Pay + Payment Confirmation) */}
           {tab === 'billing' && billing && (
             <div className="space-y-6">
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div
+                className={`rounded-xl border p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                  billing.current?.plan_code === 'prime_1h'
+                    ? 'border-amber-400/70 dark:border-amber-500/60 bg-gradient-to-r from-amber-500/10 via-white to-white dark:from-amber-500/15 dark:via-slate-900 dark:to-slate-900'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                }`}
+              >
                 <div>
-                  <div className="text-xs text-slate-500">Current Subscription</div>
-                  <div className="font-display text-xl font-bold mt-0.5">
-                    {billing.current?.plan_name || 'Free'} Plan · {billing.current?.status}
+                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <span>Current Subscription</span>
+                    {billing.current?.plan_code === 'prime_1h' && <GoldenPrimeLogo size="sm" showLabel />}
                   </div>
+                  <div className="font-display text-xl font-bold mt-0.5 flex items-center gap-2">
+                    <span>
+                      {billing.current?.plan_name || 'Free'} Plan ·{' '}
+                      {billing.current?.is_trial ? '3-Day Free Trial' : billing.current?.status}
+                    </span>
+                  </div>
+                  {billing.current?.plan_code === 'prime_1h' && billing.current?.current_period_end && (
+                    <div className="text-xs font-medium text-amber-600 dark:text-amber-400 mt-1">
+                      1-Hour Golden Prime active until {new Date(billing.current.current_period_end).toLocaleTimeString()}
+                    </div>
+                  )}
+                  {billing.current?.is_trial === 1 && billing.current?.trial_ends_at && (
+                    <div className="text-xs text-blue-600 dark:text-blue-400 mt-1">
+                      Trial ends {new Date(billing.current.trial_ends_at).toLocaleString()} · UPI Auto-Pay required &amp; active
+                      {billing.current.auto_pay_upi_id ? ` (${billing.current.auto_pay_upi_id})` : ''}
+                      {billing.current.auto_pay_mandate_ref ? ` · Ref ${billing.current.auto_pay_mandate_ref}` : ''}
+                    </div>
+                  )}
                 </div>
-                <div className="text-xs text-slate-500">
-                  Payment provider: {billing.stripeConfigured ? 'Stripe Live Checkout' : 'Stripe Secret Not Configured (Free Tier Active)'}
+                <div className="flex flex-col sm:items-end gap-2">
+                  <div className="text-xs text-slate-500">
+                    Payment provider:{' '}
+                    {billing.upiConfigured
+                      ? `Sandeep UPI Gateway (${billing.gatewayMode === 'test' ? 'Test Mode /api/v1/orders' : 'Live Intent /api/v1/live/orders'})`
+                      : 'Sandeep UPI Gateway (Server env vars not yet configured)'}
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500">
+                    Webhook: {typeof window !== 'undefined' ? `${window.location.origin}/api/webhooks/payments` : '/api/webhooks/payments'}
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500">
+                    Return URL: {typeof window !== 'undefined' ? `${window.location.origin}/billing` : '/billing'}
+                  </div>
+                  {billing.current?.is_trial === 1 ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await apiRequest('/api/dashboard/billing/change-plan', {
+                            method: 'POST',
+                            token: accessToken,
+                            body: { planCode: 'free' },
+                          });
+                          const b = await apiRequest<any>('/api/dashboard/billing', { token: accessToken });
+                          setBilling(b);
+                          flash('ok', 'Trial cancelled and reverted to Free plan.');
+                        } catch (err) {
+                          flash('err', err instanceof Error ? err.message : 'Unable to cancel trial.');
+                        }
+                      }}
+                      className="rounded-lg border border-red-300 dark:border-red-800 px-3 py-1.5 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-500/10 cursor-pointer"
+                    >
+                      Cancel Trial (Switch to Free)
+                    </button>
+                  ) : billing.current?.plan_code !== 'free' ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const nextEnabled = !billing.current?.auto_pay_enabled;
+                          if (nextEnabled && !billing.current?.auto_pay_upi_id && !trialUpiId.trim()) {
+                            flash('err', 'Enter your UPI ID (e.g. name@upi) below to enable Auto-Pay.');
+                            return;
+                          }
+                          await apiRequest('/api/dashboard/billing/auto-pay', {
+                            method: 'POST',
+                            token: accessToken,
+                            body: {
+                              autoPayEnabled: nextEnabled,
+                              upiId: trialUpiId.trim() || undefined,
+                            },
+                          });
+                          const b = await apiRequest<any>('/api/dashboard/billing', { token: accessToken });
+                          setBilling(b);
+                          flash('ok', nextEnabled ? 'UPI Auto-Pay enabled for renewal.' : 'UPI Auto-Pay disabled.');
+                        } catch (err) {
+                          flash('err', err instanceof Error ? err.message : 'Unable to update Auto-Pay setting.');
+                        }
+                      }}
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      {billing.current?.auto_pay_enabled ? 'Disable Auto-Pay' : 'Enable UPI Auto-Pay'}
+                    </button>
+                  ) : null}
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              {payNowError && (
+                <div className="rounded-xl border border-red-300 dark:border-red-800 bg-red-500/10 px-4 py-3 text-xs text-red-700 dark:text-red-300">
+                  {payNowError}
+                </div>
+              )}
+
+              {completedPayment && (
+                <div
+                  className={`rounded-xl border p-5 space-y-3 ${
+                    completedPayment.planCode === 'prime_1h'
+                      ? 'border-amber-400/80 dark:border-amber-500/70 bg-gradient-to-r from-emerald-500/10 via-amber-500/10 to-white dark:from-emerald-500/15 dark:via-amber-500/10 dark:to-slate-900'
+                      : 'border-emerald-500/50 bg-emerald-500/10'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-500 text-white">
+                        <Check className="h-4 w-4" />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-display text-base font-bold text-emerald-700 dark:text-emerald-300">
+                            Payment Completed &amp; Verified
+                          </span>
+                          {completedPayment.planCode === 'prime_1h' && <GoldenPrimeLogo size="sm" showLabel />}
+                        </div>
+                        <div className="text-xs text-slate-700 dark:text-slate-200">
+                          <span className="font-semibold">{completedPayment.planName}</span> is now active on your account
+                          {completedPayment.periodEnd
+                            ? ` until ${new Date(completedPayment.periodEnd).toLocaleString()}`
+                            : '.'}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        addDismissedPaidOrderId(completedPayment.id);
+                        setCompletedPayment(null);
+                      }}
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-emerald-500/20 text-xs">
+                    <div>
+                      <div className="text-slate-500">Amount Paid</div>
+                      <div className="font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                        ₹{(completedPayment.amountMinor / 100).toLocaleString('en-IN', {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500">Order Reference</div>
+                      <div className="font-mono font-semibold text-slate-900 dark:text-white">
+                        {completedPayment.orderRef}
+                        {completedPayment.gatewayOrderRef ? ` (${completedPayment.gatewayOrderRef})` : ''}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500">UTR / Transaction ID</div>
+                      <div className="font-mono font-semibold text-slate-900 dark:text-white">
+                        {completedPayment.transactionId || 'Verified via Gateway'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500">Verified At</div>
+                      <div className="font-mono text-slate-900 dark:text-white">
+                        {completedPayment.paidAt ? new Date(completedPayment.paidAt).toLocaleString() : 'Just now'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeCheckout && (
+                <div className="rounded-xl border border-blue-500/40 bg-blue-500/5 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-blue-600 dark:text-blue-400">
+                        UPI Payment Request Ready · Awaiting Payment &amp; Auto-Verification ({activeCheckout.status}
+                        {checkingPaymentStatus ? ' · checking…' : ''})
+                      </div>
+                      <div className="font-mono text-sm font-bold mt-0.5 tabular-nums">
+                        ₹{(activeCheckout.amountMinor / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · Order {activeCheckout.orderRef}
+                        {activeCheckout.gatewayOrderRef ? ` · Gateway Ref ${activeCheckout.gatewayOrderRef}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {activeCheckout.checkoutUrl && (
+                        <a
+                          href={activeCheckout.checkoutUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                        >
+                          Proceed to Sandeep UPI Checkout →
+                        </a>
+                      )}
+                      {activeCheckout.upiIntentUrl && (
+                        <a
+                          href={activeCheckout.upiIntentUrl}
+                          className="rounded-lg border border-blue-600 px-3 py-2 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-500/10"
+                        >
+                          Pay via UPI App (GPay / PhonePe / Paytm)
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const st = await apiRequest<{ order: any }>(
+                              `/api/dashboard/billing/orders/${activeCheckout.id}/status`,
+                              { token: accessToken }
+                            );
+                            const b = await apiRequest<any>('/api/dashboard/billing', { token: accessToken });
+                            setBilling(b);
+                            if (st.order.status === 'paid') {
+                              await applySettledOrderBanner(st.order, b);
+                              return;
+                            }
+                            setActiveCheckout((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    status: st.order.status,
+                                    gatewayOrderRef: st.order.gateway_order_ref ?? prev.gatewayOrderRef,
+                                  }
+                                : null
+                            );
+                            flash('ok', `Order ${activeCheckout.orderRef} status: ${st.order.status}.`);
+                          } catch (err) {
+                            flash('err', err instanceof Error ? err.message : 'Failed to refresh payment status.');
+                          }
+                        }}
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        Refresh Payment Status
+                      </button>
+                    </div>
+                  </div>
+                  {!activeCheckout.checkoutUrl && !activeCheckout.upiIntentUrl && (
+                    <div className="text-xs text-slate-600 dark:text-slate-300">
+                      Gateway created this order in <span className="font-mono">{activeCheckout.mode || 'test'}</span> mode without a public checkout URL. Verify via gateway status polling or submit your UTR reference below once settled.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {billing.trialEligible && (
+                <div className="rounded-xl border border-blue-500/30 bg-blue-500/5 p-5 space-y-3">
+                  <div>
+                    <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                      3-Day Free Trial (UPI Auto-Pay Required)
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                      Unlock Starter, Growth, or Business quotas free for {billing.trialDays ?? 3} days. A valid UPI ID is required for Auto-Pay — when your 3-day trial ends, a monthly UPI Auto-Pay renewal order is automatically generated unless you cancel first.
+                    </p>
+                  </div>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      Required Auto-Pay UPI ID:
+                    </label>
+                    <input
+                      value={trialUpiId}
+                      onChange={(e) => setTrialUpiId(e.target.value)}
+                      placeholder="yourname@upi (required for 3-day trial)"
+                      className="sm:w-72 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
                 {billing.plans.map((p) => {
                   const isCurrent = billing.current?.plan_code === p.code;
+                  const isPrime1h = p.code === 'prime_1h';
+                  const isPaidPlan = (p.price_monthly_inr_paise ?? 0) > 0;
+                  const inrRupees = ((p.price_monthly_inr_paise ?? 0) / 100).toLocaleString('en-IN');
+                  const isBusy = creatingPlanCode === p.code;
+                  const canTriggerPlanAction = !isBusy && (!isCurrent || Boolean(billing.current?.is_trial));
+
+                  const openCheckoutTarget = (targetUrl: string) => {
+                    try {
+                      if (targetUrl.toLowerCase().startsWith('upi:')) {
+                        window.location.assign(targetUrl);
+                        return;
+                      }
+                      // Open hosted Sandeep UPI Checkout in a new tab so this Billing page stays open & auto-polls until verified
+                      const link = document.createElement('a');
+                      link.href = targetUrl;
+                      link.target = '_blank';
+                      link.rel = 'noopener noreferrer';
+                      document.body.appendChild(link);
+                      link.click();
+                      link.remove();
+                    } catch {
+                      // Fallback link stays visible in activeCheckout card above
+                    }
+                  };
+
+                  const handleSelectOrPayPlan = async () => {
+                    if (!canTriggerPlanAction) return;
+                    setPayNowError(null);
+                    setCreatingPlanCode(p.code);
+                    try {
+                      const res = await apiRequest<{
+                        pendingOrder?: any;
+                        checkoutUrl?: string;
+                        upiIntentUrl?: string;
+                        updated?: boolean;
+                        message?: string;
+                      }>('/api/dashboard/billing/change-plan', {
+                        method: 'POST',
+                        token: accessToken,
+                        body: { planCode: p.code },
+                      });
+                      if (res.pendingOrder) {
+                        setCompletedPayment(null);
+                        setActiveCheckout(res.pendingOrder);
+                        writePendingCheckoutStorage(res.pendingOrder.id);
+                      }
+                      const b = await apiRequest<any>('/api/dashboard/billing', { token: accessToken });
+                      setBilling(b);
+                      const directTarget = res.checkoutUrl || res.upiIntentUrl;
+                      if (directTarget) {
+                        openCheckoutTarget(directTarget);
+                        flash(
+                          'ok',
+                          res.message ||
+                            `Checkout opened for ${p.name} (₹${inrRupees}). Status auto-updates once paid.`
+                        );
+                      } else if (res.pendingOrder) {
+                        flash('ok', res.message || `UPI order ${res.pendingOrder.orderRef} created.`);
+                      } else {
+                        flash('ok', `Switched to ${p.name} plan.`);
+                      }
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message : 'Unable to create UPI payment for plan.';
+                      setPayNowError(msg);
+                      flash('err', msg);
+                    } finally {
+                      setCreatingPlanCode(null);
+                    }
+                  };
+
                   return (
-                    <div key={p.code} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 flex flex-col justify-between space-y-4">
+                    <div
+                      key={p.code}
+                      className={`rounded-xl border p-5 flex flex-col justify-between space-y-4 ${
+                        isPrime1h
+                          ? 'border-amber-400/80 dark:border-amber-500/70 bg-gradient-to-b from-amber-500/12 via-white to-white dark:from-amber-500/15 dark:via-slate-900 dark:to-slate-900 shadow-[0_0_24px_-10px_rgba(245,158,11,0.45)]'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                      }`}
+                    >
                       <div>
-                        <div className="font-display text-lg font-bold">{p.name}</div>
-                        <div className="text-2xl font-bold tabular-nums mt-1">${(p.price_monthly_cents / 100).toFixed(0)}/mo</div>
+                        {isPrime1h ? (
+                          <div className="space-y-1.5">
+                            <GoldenPrimeLogo size="md" showLabel />
+                            <div className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                              {p.name}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="font-display text-lg font-bold">{p.name}</div>
+                        )}
+
+                        {isPaidPlan && canTriggerPlanAction ? (
+                          <button
+                            type="button"
+                            onClick={handleSelectOrPayPlan}
+                            disabled={isBusy}
+                            title={`Tap to open ₹${inrRupees} checkout`}
+                            className={`mt-1 text-left group inline-flex items-baseline gap-1 cursor-pointer rounded-md px-1.5 py-0.5 -ml-1.5 transition-colors ${
+                              isPrime1h
+                                ? 'hover:bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                : 'hover:bg-blue-500/10 text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            <span className="text-2xl font-bold tabular-nums underline decoration-dotted underline-offset-4">
+                              ₹{inrRupees}
+                            </span>
+                            <span className="text-xs font-semibold text-slate-500">
+                              {isPrime1h ? '/ 1 hr' : '/ mo'}
+                            </span>
+                          </button>
+                        ) : (
+                          <div className="text-2xl font-bold tabular-nums mt-1">
+                            ₹{inrRupees}
+                            <span className="text-xs font-semibold text-slate-500 ml-1">
+                              {isPrime1h ? '/ 1 hr' : '/ mo'}
+                            </span>
+                          </div>
+                        )}
+
+                        {isPrime1h ? (
+                          <div className="text-xs font-medium text-amber-600 dark:text-amber-400 mt-1">
+                            1-hour instant pass · Auto-expires after 1 hr
+                          </div>
+                        ) : (
+                          isPaidPlan && (
+                            <div className="text-xs font-medium text-blue-600 dark:text-blue-400 mt-0.5">
+                              3-day free trial · Auto-Pay required
+                            </div>
+                          )
+                        )}
                         <div className="text-xs text-slate-500 mt-2 space-y-1 tabular-nums">
                           <div>{p.project_limit} Projects</div>
                           <div>{p.api_request_limit.toLocaleString()} Requests/mo</div>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        disabled={isCurrent}
-                        onClick={async () => {
-                          try {
-                            const res = await apiRequest<{ checkoutUrl?: string; updated?: boolean }>(
-                              '/api/dashboard/billing/change-plan',
-                              {
-                                method: 'POST',
-                                token: accessToken,
-                                body: { planCode: p.code },
+                      <div className="space-y-2">
+                        {isPaidPlan && !isPrime1h && !isCurrent && billing.trialEligible && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const cleanedUpi = trialUpiId.trim();
+                              if (!/^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/.test(cleanedUpi)) {
+                                flash('err', 'Enter a valid Auto-Pay UPI ID (e.g. name@upi) above to start your 3-day free trial.');
+                                return;
                               }
-                            );
-                            if (res.checkoutUrl) {
-                              window.location.assign(res.checkoutUrl);
-                            } else {
-                              const b = await apiRequest<any>('/api/dashboard/billing', { token: accessToken });
-                              setBilling(b);
-                              flash('ok', `Switched to ${p.name} plan.`);
-                            }
-                          } catch (err) {
-                            flash('err', err instanceof Error ? err.message : 'Unable to switch plan.');
-                          }
-                        }}
-                        className={`w-full rounded-lg px-3 py-2 text-xs font-semibold cursor-pointer ${
-                          isCurrent
-                            ? 'bg-slate-100 dark:bg-slate-800 text-slate-500 cursor-default'
-                            : 'bg-blue-600 text-white hover:bg-blue-700'
-                        }`}
-                      >
-                        {isCurrent ? 'Current Plan' : p.price_monthly_cents === 0 ? 'Switch to Free' : 'Upgrade Plan'}
-                      </button>
+                              try {
+                                const res = await apiRequest<{
+                                  trialEndsAt: string;
+                                  autoPayEnabled: boolean;
+                                  planName: string;
+                                }>('/api/dashboard/billing/start-trial', {
+                                  method: 'POST',
+                                  token: accessToken,
+                                  body: {
+                                    planCode: p.code,
+                                    autoPayEnabled: true,
+                                    upiId: cleanedUpi,
+                                  },
+                                });
+                                const b = await apiRequest<any>('/api/dashboard/billing', { token: accessToken });
+                                setBilling(b);
+                                flash(
+                                  'ok',
+                                  `3-day free trial started for ${res.planName} until ${new Date(res.trialEndsAt).toLocaleDateString()} with UPI Auto-Pay (${cleanedUpi}).`
+                                );
+                              } catch (err) {
+                                flash('err', err instanceof Error ? err.message : 'Unable to start 3-day free trial.');
+                              }
+                            }}
+                            className="w-full rounded-lg border border-blue-600 text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 px-3 py-2 text-xs font-semibold cursor-pointer"
+                          >
+                            Start 3-Day Free Trial
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={!canTriggerPlanAction}
+                          onClick={handleSelectOrPayPlan}
+                          className={`w-full rounded-lg px-3 py-2 text-xs font-semibold ${
+                            !canTriggerPlanAction
+                              ? 'bg-slate-100 dark:bg-slate-800 text-slate-500 cursor-default'
+                              : isPrime1h
+                                ? 'bg-gradient-to-r from-amber-500 via-yellow-500 to-amber-600 text-slate-950 hover:from-amber-400 hover:to-amber-500 shadow-sm cursor-pointer'
+                                : 'bg-blue-600 text-white hover:bg-blue-700 cursor-pointer'
+                          }`}
+                        >
+                          {isBusy
+                            ? 'Opening Checkout...'
+                            : isCurrent && !billing.current?.is_trial
+                              ? isPrime1h
+                                ? 'Active Prime Pass'
+                                : 'Current Plan'
+                              : isCurrent && billing.current?.is_trial
+                                ? 'Upgrade Now via UPI'
+                                : !isPaidPlan
+                                  ? 'Switch to Free'
+                                  : isPrime1h
+                                    ? 'Pay ₹1 & Open Checkout'
+                                    : `Pay ₹${inrRupees} via UPI`}
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
               </div>
+
+              {billing.orders && billing.orders.length > 0 && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+                  <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-display font-bold text-sm">Recent UPI Checkout Orders &amp; Payment Confirmation</span>
+                    <span className="text-xs text-slate-500">Complete payment via checkout link or enter your UPI UTR / Transaction ID</span>
+                  </div>
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                      <tr>
+                        <th className="p-3">Order / Gateway Ref</th>
+                        <th className="p-3">Type / Plan</th>
+                        <th className="p-3">Amount</th>
+                        <th className="p-3">Status</th>
+                        <th className="p-3">UTR / Txn Ref</th>
+                        <th className="p-3 text-right">Confirm / Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {billing.orders.map((ord) => {
+                        const canSubmitUtr = ord.status === 'pending' || ord.status === 'pending_verification';
+                        const utrVal = utrByOrder[ord.id] ?? '';
+                        return (
+                          <tr key={ord.id}>
+                            <td className="p-3 font-mono font-semibold">
+                              <div>{ord.order_ref}</div>
+                              {ord.gateway_order_ref && (
+                                <div className="text-[10px] font-normal text-slate-500">{ord.gateway_order_ref}</div>
+                              )}
+                              {ord.is_autopay === 1 && (
+                                <span className="text-[10px] font-sans font-semibold text-blue-600 dark:text-blue-400">
+                                  Auto-Pay
+                                </span>
+                              )}
+                            </td>
+                            <td className="p-3 capitalize">
+                              {ord.payment_type === 'custom_payment' ? (ord.description || 'Custom UPI Payment') : ord.plan_code}
+                            </td>
+                            <td className="p-3 font-mono tabular-nums">
+                              ₹{(ord.amount_minor / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </td>
+                            <td className="p-3 font-mono">{ord.status}</td>
+                            <td className="p-3 font-mono text-slate-600 dark:text-slate-300">
+                              {ord.transaction_id || '—'}
+                            </td>
+                            <td className="p-3 text-right">
+                              <div className="flex flex-wrap items-center justify-end gap-2">
+                                {ord.checkout_url && canSubmitUtr && (
+                                  <a
+                                    href={ord.checkout_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={() => {
+                                      writePendingCheckoutStorage(ord.id);
+                                      setCompletedPayment(null);
+                                      setActiveCheckout({
+                                        id: ord.id,
+                                        orderRef: ord.order_ref,
+                                        gatewayOrderRef: ord.gateway_order_ref ?? null,
+                                        amountMinor: ord.amount_minor,
+                                        status: ord.status,
+                                        checkoutUrl: ord.checkout_url,
+                                        upiIntentUrl: ord.upi_intent_url ?? null,
+                                      });
+                                    }}
+                                    className="font-semibold text-blue-600 dark:text-blue-400 hover:underline"
+                                  >
+                                    Open Checkout
+                                  </a>
+                                )}
+                                {ord.upi_intent_url && canSubmitUtr && (
+                                  <a
+                                    href={ord.upi_intent_url}
+                                    className="font-semibold text-blue-600 dark:text-blue-400 hover:underline"
+                                  >
+                                    Pay UPI App
+                                  </a>
+                                )}
+                                {canSubmitUtr && (
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <input
+                                      value={utrVal}
+                                      onChange={(e) => setUtrByOrder((prev) => ({ ...prev, [ord.id]: e.target.value }))}
+                                      placeholder="Enter UTR / Txn ID"
+                                      className="w-36 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-[11px] font-mono"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={utrBusyOrderId === ord.id}
+                                      onClick={async () => {
+                                        const txId = (utrByOrder[ord.id] || '').trim();
+                                        if (txId.length < 6) {
+                                          flash('err', 'Enter a valid UPI Transaction ID / UTR (at least 6 characters).');
+                                          return;
+                                        }
+                                        setUtrBusyOrderId(ord.id);
+                                        try {
+                                          const confirmRes = await apiRequest<{ message?: string }>(
+                                            `/api/dashboard/billing/orders/${ord.id}/confirm`,
+                                            {
+                                              method: 'POST',
+                                              token: accessToken,
+                                              body: { transactionId: txId },
+                                            }
+                                          );
+                                          writePendingCheckoutStorage(ord.id);
+                                          setActiveCheckout({
+                                            id: ord.id,
+                                            orderRef: ord.order_ref,
+                                            gatewayOrderRef: ord.gateway_order_ref ?? null,
+                                            amountMinor: ord.amount_minor,
+                                            status: 'needs_review',
+                                            checkoutUrl: ord.checkout_url ?? null,
+                                            upiIntentUrl: ord.upi_intent_url ?? null,
+                                          });
+                                          const b = await apiRequest<any>('/api/dashboard/billing?sync=1', { token: accessToken });
+                                          setBilling(b);
+                                          setUtrByOrder((prev) => {
+                                            const copy = { ...prev };
+                                            delete copy[ord.id];
+                                            return copy;
+                                          });
+                                          if (b?.recentlySettledOrder?.id === ord.id) {
+                                            await applySettledOrderBanner(b.recentlySettledOrder, b);
+                                          } else {
+                                            flash('ok', confirmRes.message || `Payment reference submitted for ${ord.order_ref}.`);
+                                          }
+                                        } catch (err) {
+                                          flash('err', err instanceof Error ? err.message : 'Unable to confirm UPI payment.');
+                                        } finally {
+                                          setUtrBusyOrderId(null);
+                                        }
+                                      }}
+                                      className="rounded bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      Confirm Payment
+                                    </button>
+                                  </div>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    try {
+                                      const stRes = await apiRequest<{ order: any }>(
+                                        `/api/dashboard/billing/orders/${ord.id}/status`,
+                                        { token: accessToken }
+                                      );
+                                      const b = await apiRequest<any>('/api/dashboard/billing', { token: accessToken });
+                                      setBilling(b);
+                                      if (stRes.order.status === 'paid') {
+                                        await applySettledOrderBanner(stRes.order, b);
+                                      } else {
+                                        flash('ok', `Order ${ord.order_ref} status: ${stRes.order.status}.`);
+                                      }
+                                    } catch (err) {
+                                      flash('err', err instanceof Error ? err.message : 'Unable to refresh order status.');
+                                    }
+                                  }}
+                                  className="font-semibold text-slate-600 dark:text-slate-300 hover:underline cursor-pointer"
+                                >
+                                  Refresh Status
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {billing.history && billing.history.length > 0 && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+                  <div className="p-4 border-b border-slate-200 dark:border-slate-800 font-display font-bold text-sm">
+                    Paid Invoices &amp; Billing History
+                  </div>
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                      <tr>
+                        <th className="p-3">Invoice</th>
+                        <th className="p-3">Plan</th>
+                        <th className="p-3">Amount</th>
+                        <th className="p-3">Status</th>
+                        <th className="p-3">Date</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {billing.history.map((inv) => (
+                        <tr key={inv.id}>
+                          <td className="p-3 font-mono font-semibold">{inv.invoice_number}</td>
+                          <td className="p-3 capitalize">{inv.plan_code}</td>
+                          <td className="p-3 font-mono tabular-nums">₹{(inv.amount_cents / 100).toLocaleString('en-IN')}</td>
+                          <td className="p-3 font-mono text-emerald-600 dark:text-emerald-400">{inv.status}</td>
+                          <td className="p-3 whitespace-nowrap">{new Date(inv.created_at).toLocaleString()}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )}
 
@@ -1675,13 +2690,17 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    await apiRequest('/api/account/me', {
-                      method: 'PATCH',
-                      token: accessToken,
-                      body: { name: profileName },
-                    });
-                    await onAccountUpdated();
-                    flash('ok', 'Profile updated.');
+                    try {
+                      await apiRequest('/api/account/me', {
+                        method: 'PATCH',
+                        token: accessToken,
+                        body: { name: profileName },
+                      });
+                      await onAccountUpdated();
+                      flash('ok', 'Profile updated.');
+                    } catch (err) {
+                      flash('err', err instanceof Error ? err.message : 'Profile update failed.');
+                    }
                   }}
                   className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
                 >
@@ -1752,18 +2771,31 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        const res = await apiRequest<{ emailDelivery?: { delivered: boolean; error?: string } }>(
-                          '/api/account/change-email',
-                          {
-                            method: 'POST',
-                            token: accessToken,
-                            body: { newEmail, gmailAccessToken: gmailAccessToken || undefined },
+                        const normalized = newEmail.trim().toLowerCase();
+                        if (!normalized || !normalized.includes('@')) {
+                          flash('err', 'Please enter a valid new email address.');
+                          return;
+                        }
+                        if (normalized === account.email.toLowerCase()) {
+                          flash('err', 'Please enter a different email address.');
+                          return;
+                        }
+                        try {
+                          const res = await apiRequest<{ emailDelivery?: { delivered: boolean; error?: string } }>(
+                            '/api/account/change-email',
+                            {
+                              method: 'POST',
+                              token: accessToken,
+                              body: { newEmail: normalized, gmailAccessToken: gmailAccessToken || undefined },
+                            }
+                          );
+                          if (res.emailDelivery?.delivered) {
+                            flash('ok', 'Verification email sent to your new address.');
+                          } else {
+                            flash('err', res.emailDelivery?.error || 'Connect Gmail Workspace in the Email tab to send email change confirmations.');
                           }
-                        );
-                        if (res.emailDelivery?.delivered) {
-                          flash('ok', 'Verification email sent to your new address.');
-                        } else {
-                          flash('err', res.emailDelivery?.error || 'Connect Gmail Workspace or set RESEND_API_KEY to send email change confirmations.');
+                        } catch (err) {
+                          flash('err', err instanceof Error ? err.message : 'Unable to request email change.');
                         }
                       }}
                       className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs font-semibold cursor-pointer"
@@ -1781,13 +2813,23 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        await apiRequest('/api/account/confirm-email-change', {
-                          method: 'POST',
-                          token: accessToken,
-                          body: { token: emailChangeToken },
-                        });
-                        await onAccountUpdated();
-                        flash('ok', 'Email address updated.');
+                        if (!emailChangeToken.trim()) {
+                          flash('err', 'Please enter the confirmation token.');
+                          return;
+                        }
+                        try {
+                          await apiRequest('/api/account/confirm-email-change', {
+                            method: 'POST',
+                            token: accessToken,
+                            body: { token: emailChangeToken.trim() },
+                          });
+                          setEmailChangeToken('');
+                          setNewEmail('');
+                          await onAccountUpdated();
+                          flash('ok', 'Email address updated.');
+                        } catch (err) {
+                          flash('err', err instanceof Error ? err.message : 'Unable to confirm email change.');
+                        }
                       }}
                       className="rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white cursor-pointer"
                     >
@@ -1815,12 +2857,17 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiRequest(`/api/account/sessions/${s.id}`, {
-                              method: 'DELETE',
-                              token: accessToken,
-                            });
-                            const r = await apiRequest<{ sessions: any[] }>('/api/account/sessions', { token: accessToken });
-                            setSessions(r.sessions);
+                            try {
+                              await apiRequest(`/api/account/sessions/${s.id}`, {
+                                method: 'DELETE',
+                                token: accessToken,
+                              });
+                              const r = await apiRequest<{ sessions: any[] }>('/api/account/sessions', { token: accessToken });
+                              setSessions(r.sessions);
+                              flash('ok', 'Session revoked.');
+                            } catch (err) {
+                              flash('err', err instanceof Error ? err.message : 'Unable to revoke session.');
+                            }
                           }}
                           className="text-red-600 dark:text-red-400 font-semibold hover:underline cursor-pointer"
                         >
@@ -1851,13 +2898,18 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                       destructive: true,
                       requireTypedText: 'DELETE MY ACCOUNT',
                       action: async () => {
-                        await apiRequest('/api/account/me', {
-                          method: 'DELETE',
-                          token: accessToken,
-                          body: { confirmation: 'DELETE MY ACCOUNT' },
-                        });
-                        setConfirmState(null);
-                        await onLogout();
+                        try {
+                          await apiRequest('/api/account/me', {
+                            method: 'DELETE',
+                            token: accessToken,
+                            body: { confirmation: 'DELETE MY ACCOUNT' },
+                          });
+                          setConfirmState(null);
+                          await onLogout();
+                        } catch (err) {
+                          setConfirmState(null);
+                          flash('err', err instanceof Error ? err.message : 'Unable to delete account.');
+                        }
                       },
                     })
                   }

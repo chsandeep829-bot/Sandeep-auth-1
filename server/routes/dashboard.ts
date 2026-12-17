@@ -21,6 +21,17 @@ import {
 } from '../storage.ts';
 import { dispatchTransactionalEmail, type EmailTemplateType } from '../email.ts';
 import { dispatchProjectWebhooks } from '../webhooks.ts';
+import { syncExpiredTrialAndAutoPay, TRIAL_DURATION_DAYS } from '../billingTrial.ts';
+import {
+  createGatewayOrder,
+  detectGatewayMode,
+  generateSafeOrderRef,
+  logPaymentEvent,
+  parseRupeesToPaise,
+  pollGatewayOrderStatus,
+  sanitizeIdempotencyKey,
+  validateAmountMinor,
+} from '../upiGateway.ts';
 
 function slugify(input: string): string {
   return input
@@ -143,7 +154,8 @@ export function createDashboardRouter(db: Client): Router {
       return res.status(400).json({ error: 'validation_error', message: parsed.error.issues[0]?.message || 'Invalid project data' });
     }
 
-    // Enforce plan project limit
+    // Sync any expired trial before enforcing plan project limit
+    await syncExpiredTrialAndAutoPay(db, req.account!.id);
     const plan = await queryOne<{ project_limit: number; name: string }>(
       db,
       `SELECT sp.project_limit, sp.name FROM subscriptions s JOIN subscription_plans sp ON s.plan_code = sp.code WHERE s.account_id = ?`,
@@ -843,12 +855,75 @@ export function createDashboardRouter(db: Client): Router {
     return res.json(result);
   });
 
-  // Billing & Subscriptions
+  // Billing & Subscriptions (UPI Gateway + 3-Day Free Trial + Auto-Pay)
   router.get('/billing', async (req, res) => {
-    const plans = await queryAll(db, `SELECT * FROM subscription_plans ORDER BY price_monthly_cents ASC`);
-    const current = await queryOne(
+    await syncExpiredTrialAndAutoPay(db, req.account!.id);
+
+    let recentlySettledOrder: Record<string, any> | null = null;
+    const shouldSync = req.query.sync === '1' || req.query.sync === 'true';
+    if (shouldSync) {
+      const latestPending = await queryOne<{
+        id: string;
+        account_id: string;
+        order_ref: string;
+        gateway_order_id: string | null;
+        gateway_order_ref: string | null;
+        payment_type: string | null;
+        status: string;
+        amount_minor: number;
+        currency: string;
+        plan_code: string;
+        transaction_id: string | null;
+        checkout_url: string | null;
+        verified_at: string | null;
+      }>(
+        db,
+        `SELECT id, account_id, order_ref, gateway_order_id, gateway_order_ref, payment_type, status, amount_minor, currency, plan_code, transaction_id, checkout_url, verified_at
+         FROM upi_payment_orders
+         WHERE account_id = ? AND gateway_order_id IS NOT NULL AND status IN ('pending', 'pending_verification', 'needs_review')
+         ORDER BY created_at DESC LIMIT 1`,
+        [req.account!.id]
+      );
+      if (latestPending) {
+        const synced = await syncSingleGatewayOrder(latestPending, getClientIp(req));
+        if (synced.justSettled) {
+          recentlySettledOrder = synced.order;
+        }
+      }
+      if (!recentlySettledOrder) {
+        const recentPaid = await queryOne<Record<string, any>>(
+          db,
+          `SELECT id, account_id, order_ref, gateway_order_id, gateway_order_ref, payment_type, status, amount_minor, currency, plan_code, transaction_id, checkout_url, verified_at, updated_at
+           FROM upi_payment_orders
+           WHERE account_id = ? AND status = 'paid' AND verified_at IS NOT NULL
+           ORDER BY verified_at DESC LIMIT 1`,
+          [req.account!.id]
+        );
+        if (recentPaid?.verified_at) {
+          const ageMs = Date.now() - new Date(recentPaid.verified_at).getTime();
+          if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= 10 * 60 * 1000) {
+            recentlySettledOrder = recentPaid;
+          }
+        }
+      }
+    }
+
+    const plans = await queryAll(db, `SELECT * FROM subscription_plans ORDER BY price_monthly_inr_paise ASC`);
+    const current = await queryOne<{
+      id: string;
+      plan_code: string;
+      status: string;
+      is_trial: number;
+      trial_used: number;
+      trial_started_at: string | null;
+      trial_ends_at: string | null;
+      auto_pay_enabled: number;
+      auto_pay_upi_id: string | null;
+      auto_pay_mandate_ref: string | null;
+      [key: string]: any;
+    }>(
       db,
-      `SELECT s.*, sp.name as plan_name, sp.price_monthly_cents, sp.project_limit, sp.api_request_limit, sp.storage_limit_bytes
+      `SELECT s.*, sp.name as plan_name, sp.price_monthly_cents, sp.price_monthly_inr_paise, sp.project_limit, sp.api_request_limit, sp.storage_limit_bytes
        FROM subscriptions s JOIN subscription_plans sp ON s.plan_code = sp.code WHERE s.account_id = ?`,
       [req.account!.id]
     );
@@ -857,33 +932,330 @@ export function createDashboardRouter(db: Client): Router {
       `SELECT * FROM billing_history WHERE account_id = ? ORDER BY created_at DESC LIMIT 20`,
       [req.account!.id]
     );
+    const orders = await queryAll(
+      db,
+      `SELECT id, plan_code, payment_type, order_ref, gateway_order_id, gateway_order_ref, gateway_mode, description, customer_name, expires_at, error_message, amount_minor, currency, checkout_url, upi_intent_url, status, is_autopay, mandate_ref, transaction_id, verified_at, created_at, updated_at
+       FROM upi_payment_orders WHERE account_id = ? ORDER BY created_at DESC LIMIT 20`,
+      [req.account!.id]
+    );
+    const upiKey = process.env.UPI_GATEWAY_API_KEY?.trim() || '';
+    const upiConfigured = Boolean(process.env.UPI_GATEWAY_BASE_URL?.trim() && upiKey);
+    const gatewayMode = upiConfigured ? detectGatewayMode(upiKey, process.env.UPI_GATEWAY_MODE) : 'unconfigured';
+    const trialEligible = Boolean(
+      current && !Number(current.trial_used) && !Number(current.is_trial) && current.plan_code === 'free'
+    );
+
     return res.json({
       plans,
       current,
       history,
-      stripeConfigured: Boolean(process.env.STRIPE_SECRET_KEY?.trim()),
+      orders,
+      upiConfigured,
+      gatewayMode,
+      trialEligible,
+      trialDays: TRIAL_DURATION_DAYS,
+      recentlySettledOrder,
+    });
+  });
+
+  async function settleVerifiedUpiOrder(params: {
+    order: {
+      id: string;
+      account_id: string;
+      plan_code: string;
+      payment_type?: string | null;
+      order_ref: string;
+      amount_minor: number;
+      currency: string;
+    };
+    verifiedBy: string;
+    transactionId?: string | null;
+    ipAddress?: string;
+  }) {
+    const now = new Date().toISOString();
+    const durationMs =
+      params.order.plan_code === 'prime_1h' ? 60 * 60 * 1000 : 30 * 24 * 3600 * 1000;
+    const periodEnd = new Date(Date.now() + durationMs).toISOString();
+    const invoiceNumber = `INV-${params.order.order_ref}`;
+    const isCustomPayment = params.order.payment_type === 'custom_payment';
+    await withTransaction(db, async (tx) => {
+      await executeSql(
+        tx,
+        `UPDATE upi_payment_orders
+         SET status = 'paid', transaction_id = COALESCE(?, transaction_id), verified_by = ?, verified_at = ?, updated_at = ?
+         WHERE id = ? AND status != 'paid'`,
+        [params.transactionId || null, params.verifiedBy, now, now, params.order.id]
+      );
+      if (!isCustomPayment) {
+        await executeSql(
+          tx,
+          `UPDATE subscriptions
+           SET plan_code = ?, status = 'active', is_trial = 0,
+               trial_used = CASE WHEN ? = 'prime_1h' THEN trial_used ELSE 1 END,
+               current_period_start = ?, current_period_end = ?, payment_provider = 'upi_gateway',
+               external_ref = ?, updated_at = ?
+           WHERE account_id = ?`,
+          [
+            params.order.plan_code,
+            params.order.plan_code,
+            now,
+            periodEnd,
+            params.order.order_ref,
+            now,
+            params.order.account_id,
+          ]
+        );
+      }
+      await executeSql(
+        tx,
+        `INSERT OR IGNORE INTO billing_history (id, account_id, plan_code, amount_cents, currency, status, invoice_number, created_at)
+         VALUES (?, ?, ?, ?, ?, 'paid', ?, ?)`,
+        [
+          generateId('bil'),
+          params.order.account_id,
+          isCustomPayment ? 'custom_payment' : params.order.plan_code,
+          params.order.amount_minor,
+          params.order.currency,
+          invoiceNumber,
+          now,
+        ]
+      );
+    });
+    await recordAuditEvent(db, {
+      accountId: params.order.account_id,
+      actorEmail: params.verifiedBy,
+      action: 'billing.upi_order_settled',
+      resourceType: 'upi_payment_order',
+      resourceId: params.order.id,
+      ipAddress: params.ipAddress,
+      metadata: {
+        orderRef: params.order.order_ref,
+        paymentType: params.order.payment_type || 'plan_upgrade',
+        planCode: params.order.plan_code,
+        amountMinor: params.order.amount_minor,
+      },
+    });
+  }
+
+  router.post('/billing/start-trial', async (req, res) => {
+    await syncExpiredTrialAndAutoPay(db, req.account!.id);
+
+    const schema = z.object({
+      planCode: z.enum(['starter', 'growth', 'business']),
+      autoPayEnabled: z.literal(true, {
+        message: 'UPI Auto-Pay is required to start the 3-day free trial.',
+      }),
+      upiId: z
+        .string()
+        .trim()
+        .min(5, 'A valid UPI ID (e.g. name@upi) is required for Auto-Pay on the 3-day free trial.')
+        .max(120)
+        .refine((val) => /^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/.test(val), {
+          message: 'A valid UPI ID (e.g. name@upi) is required for Auto-Pay on the 3-day free trial.',
+        }),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'validation_error',
+        message: parsed.error.issues[0]?.message || 'UPI Auto-Pay and a valid UPI ID are required for the 3-day free trial.',
+      });
+    }
+
+    const currentSub = await queryOne<{
+      id: string;
+      plan_code: string;
+      is_trial: number;
+      trial_used: number;
+      payment_provider: string | null;
+    }>(
+      db,
+      `SELECT id, plan_code, is_trial, trial_used, payment_provider FROM subscriptions WHERE account_id = ?`,
+      [req.account!.id]
+    );
+    if (!currentSub) {
+      return res.status(404).json({ error: 'not_found', message: 'Subscription record not found.' });
+    }
+    if (Number(currentSub.trial_used) === 1 || Number(currentSub.is_trial) === 1) {
+      return res.status(409).json({
+        error: 'trial_already_used',
+        message: 'Your 3-day free trial has already been used on this account.',
+      });
+    }
+    if (currentSub.plan_code !== 'free' && currentSub.payment_provider === 'upi_gateway') {
+      return res.status(409).json({
+        error: 'already_subscribed',
+        message: 'Your account already has an active paid subscription.',
+      });
+    }
+
+    const plan = await queryOne<{ code: string; name: string; price_monthly_inr_paise: number }>(
+      db,
+      `SELECT code, name, price_monthly_inr_paise FROM subscription_plans WHERE code = ?`,
+      [parsed.data.planCode]
+    );
+    if (!plan) return res.status(404).json({ error: 'not_found', message: 'Plan not found.' });
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const trialEndsAt = new Date(nowMs + TRIAL_DURATION_DAYS * 24 * 3600 * 1000).toISOString();
+    const upiId = parsed.data.upiId.trim();
+    const mandateRef = `MND-${generateOpaqueToken(5).replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8)}`;
+
+    await executeSql(
+      db,
+      `UPDATE subscriptions
+       SET plan_code = ?, status = 'active', is_trial = 1, trial_used = 1, trial_started_at = ?, trial_ends_at = ?,
+           auto_pay_enabled = 1, auto_pay_upi_id = ?, auto_pay_mandate_ref = ?,
+           current_period_start = ?, current_period_end = ?, payment_provider = 'free_trial', external_ref = ?, updated_at = ?
+       WHERE account_id = ?`,
+      [
+        plan.code,
+        nowIso,
+        trialEndsAt,
+        upiId,
+        mandateRef,
+        nowIso,
+        trialEndsAt,
+        mandateRef,
+        nowIso,
+        req.account!.id,
+      ]
+    );
+
+    await recordAuditEvent(db, {
+      accountId: req.account!.id,
+      actorEmail: req.account!.email,
+      action: 'billing.trial_started',
+      resourceType: 'subscription',
+      resourceId: currentSub.id,
+      ipAddress: getClientIp(req),
+      metadata: {
+        planCode: plan.code,
+        trialDays: TRIAL_DURATION_DAYS,
+        trialEndsAt,
+        autoPayEnabled: true,
+        mandateRef,
+      },
+    });
+
+    return res.status(201).json({
+      trialStarted: true,
+      planCode: plan.code,
+      planName: plan.name,
+      trialDays: TRIAL_DURATION_DAYS,
+      trialEndsAt,
+      autoPayEnabled: true,
+      upiId,
+      mandateRef,
+    });
+  });
+
+  router.post('/billing/auto-pay', async (req, res) => {
+    await syncExpiredTrialAndAutoPay(db, req.account!.id);
+
+    const schema = z.object({
+      autoPayEnabled: z.boolean(),
+      upiId: z
+        .string()
+        .trim()
+        .max(120)
+        .optional()
+        .refine((val) => !val || /^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/.test(val), {
+          message: 'Enter a valid UPI ID (e.g. name@upi).',
+        }),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'validation_error',
+        message: parsed.error.issues[0]?.message || 'Invalid auto-pay configuration.',
+      });
+    }
+
+    const currentSub = await queryOne<{
+      id: string;
+      plan_code: string;
+      is_trial: number;
+      auto_pay_mandate_ref: string | null;
+      auto_pay_upi_id: string | null;
+    }>(
+      db,
+      `SELECT id, plan_code, is_trial, auto_pay_mandate_ref, auto_pay_upi_id FROM subscriptions WHERE account_id = ?`,
+      [req.account!.id]
+    );
+    if (!currentSub) {
+      return res.status(404).json({ error: 'not_found', message: 'Subscription not found.' });
+    }
+
+    if (Number(currentSub.is_trial) === 1 && !parsed.data.autoPayEnabled) {
+      return res.status(400).json({
+        error: 'autopay_required_for_trial',
+        message: 'UPI Auto-Pay is required for the 3-day free trial. Switch to the Free plan to cancel your trial.',
+      });
+    }
+
+    const nextUpiId = parsed.data.autoPayEnabled
+      ? parsed.data.upiId?.trim() || currentSub.auto_pay_upi_id || null
+      : null;
+
+    if (parsed.data.autoPayEnabled && !nextUpiId) {
+      return res.status(400).json({
+        error: 'validation_error',
+        message: 'Please provide a valid UPI ID (e.g. name@upi) to enable Auto-Pay.',
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const autoPayEnabled = parsed.data.autoPayEnabled ? 1 : 0;
+    const mandateRef = parsed.data.autoPayEnabled
+      ? currentSub.auto_pay_mandate_ref ||
+        `MND-${generateOpaqueToken(5).replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8)}`
+      : null;
+
+    await executeSql(
+      db,
+      `UPDATE subscriptions SET auto_pay_enabled = ?, auto_pay_upi_id = ?, auto_pay_mandate_ref = ?, updated_at = ? WHERE account_id = ?`,
+      [autoPayEnabled, nextUpiId, mandateRef, nowIso, req.account!.id]
+    );
+
+    await recordAuditEvent(db, {
+      accountId: req.account!.id,
+      actorEmail: req.account!.email,
+      action: parsed.data.autoPayEnabled ? 'billing.autopay_enabled' : 'billing.autopay_disabled',
+      resourceType: 'subscription',
+      resourceId: currentSub.id,
+      ipAddress: getClientIp(req),
+      metadata: { planCode: currentSub.plan_code, mandateRef },
+    });
+
+    return res.json({
+      updated: true,
+      autoPayEnabled: Boolean(autoPayEnabled),
+      upiId: nextUpiId,
+      mandateRef,
     });
   });
 
   router.post('/billing/change-plan', async (req, res) => {
-    const schema = z.object({ planCode: z.enum(['free', 'starter', 'growth', 'business']) });
+    const schema = z.object({ planCode: z.enum(['free', 'prime_1h', 'starter', 'growth', 'business']) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'validation_error', message: 'Invalid subscription plan.' });
     }
-    const plan = await queryOne<{ code: string; price_monthly_cents: number; name: string }>(
+    const plan = await queryOne<{ code: string; price_monthly_inr_paise: number; name: string }>(
       db,
-      `SELECT code, price_monthly_cents, name FROM subscription_plans WHERE code = ?`,
+      `SELECT code, price_monthly_inr_paise, name FROM subscription_plans WHERE code = ?`,
       [parsed.data.planCode]
     );
     if (!plan) return res.status(404).json({ error: 'not_found', message: 'Plan not found.' });
 
     const now = new Date().toISOString();
     // Free tier switch works directly
-    if (plan.price_monthly_cents === 0) {
+    if (plan.price_monthly_inr_paise === 0) {
       await executeSql(
         db,
-        `UPDATE subscriptions SET plan_code = 'free', status = 'active', updated_at = ? WHERE account_id = ?`,
+        `UPDATE subscriptions SET plan_code = 'free', status = 'active', is_trial = 0, auto_pay_enabled = 0, auto_pay_mandate_ref = NULL, updated_at = ? WHERE account_id = ?`,
         [now, req.account!.id]
       );
       await recordAuditEvent(db, {
@@ -897,45 +1269,698 @@ export function createDashboardRouter(db: Client): Router {
       return res.json({ updated: true, planCode: 'free' });
     }
 
-    // Paid tiers require verified payment gateway (Stripe) — never simulate fake payment success
-    const stripeKey = process.env.STRIPE_SECRET_KEY?.trim();
-    if (!stripeKey) {
-      return res.status(402).json({
-        error: 'payment_provider_required',
-        message: 'Paid plan upgrades require a live STRIPE_SECRET_KEY payment provider configuration. Payment simulation is disabled.',
+    // Paid tiers create a real Sandeep UPI Gateway checkout order — never activates until verified settlement
+    const localOrderId = generateId('ord');
+    const orderRef = generateSafeOrderRef('SA');
+    const clientIdem = sanitizeIdempotencyKey(
+      typeof req.body?.idempotencyKey === 'string'
+        ? req.body.idempotencyKey
+        : typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key']
+          : null
+    );
+    const idempotencyKey = clientIdem || `sa_${localOrderId}`;
+    const description =
+      plan.code === 'prime_1h'
+        ? 'Sandeep Auth Golden Prime (1 Hour Pass)'
+        : `Sandeep Auth ${plan.name} Monthly Plan`;
+    const customerName = req.account!.name || 'Developer Account';
+
+    logPaymentEvent('payment.creation_initiated', {
+      accountId: req.account!.id,
+      paymentType: 'plan_upgrade',
+      planCode: plan.code,
+      amountMinor: plan.price_monthly_inr_paise,
+    });
+
+    if (clientIdem) {
+      const existing = await queryOne<{
+        id: string;
+        plan_code: string;
+        payment_type: string;
+        order_ref: string;
+        gateway_order_id: string | null;
+        gateway_order_ref: string | null;
+        gateway_mode: string | null;
+        amount_minor: number;
+        currency: string;
+        status: string;
+        checkout_url: string | null;
+        upi_intent_url: string | null;
+        expires_at: string | null;
+        created_at: string;
+        updated_at: string;
+      }>(
+        db,
+        `SELECT id, plan_code, payment_type, order_ref, gateway_order_id, gateway_order_ref, gateway_mode, amount_minor, currency, status, checkout_url, upi_intent_url, expires_at, created_at, updated_at
+         FROM upi_payment_orders WHERE idempotency_key = ? AND account_id = ?`,
+        [clientIdem, req.account!.id]
+      );
+      if (existing) {
+        if (existing.amount_minor !== plan.price_monthly_inr_paise || existing.plan_code !== plan.code) {
+          return res.status(409).json({
+            error: 'idempotency_conflict',
+            message: 'Idempotency key already used for a different plan or payment amount.',
+          });
+        }
+        return res.status(200).json({
+          pendingOrder: {
+            id: existing.id,
+            orderRef: existing.order_ref,
+            gatewayOrderId: existing.gateway_order_id,
+            gatewayOrderRef: existing.gateway_order_ref,
+            planCode: existing.plan_code,
+            paymentType: existing.payment_type,
+            amountMinor: existing.amount_minor,
+            currency: existing.currency,
+            status: existing.status,
+            checkoutUrl: existing.checkout_url,
+            upiIntentUrl: existing.upi_intent_url,
+            expiresAt: existing.expires_at,
+            mode: existing.gateway_mode,
+          },
+          checkoutUrl: existing.checkout_url,
+          upiIntentUrl: existing.upi_intent_url,
+          idempotentReplay: true,
+          paymentWebhookUrl: '/api/webhooks/payments',
+          message: `Existing UPI checkout order ${existing.order_ref} returned.`,
+        });
+      }
+    }
+
+    logPaymentEvent('payment.order_id_generated', {
+      accountId: req.account!.id,
+      localOrderId,
+      orderRef,
+      amountMinor: plan.price_monthly_inr_paise,
+    });
+
+    const gwRes = await createGatewayOrder({
+      accountId: req.account!.id,
+      localOrderId,
+      orderRef,
+      idempotencyKey,
+      amountMinor: plan.price_monthly_inr_paise,
+      description,
+      customerName,
+      expiresInMinutes: 60,
+    });
+
+    if (!gwRes.ok) {
+      return res.status(gwRes.httpStatus).json({
+        error: gwRes.code,
+        message: gwRes.message,
       });
     }
 
-    const params = new URLSearchParams({
-      mode: 'subscription',
-      'line_items[0][price_data][currency]': 'usd',
-      'line_items[0][price_data][product_data][name]': `Sandeep Auth ${plan.name}`,
-      'line_items[0][price_data][unit_amount]': String(plan.price_monthly_cents),
-      'line_items[0][price_data][recurring][interval]': 'month',
-      'line_items[0][quantity]': '1',
-      'metadata[account_id]': req.account!.id,
-      'metadata[plan_code]': plan.code,
-      success_url: `${process.env.APP_URL || 'https://auth.s-d.us.ci'}/dashboard?billing=success`,
-      cancel_url: `${process.env.APP_URL || 'https://auth.s-d.us.ci'}/dashboard?billing=canceled`,
-      customer_email: req.account!.email,
-    });
+    const gw = gwRes.data;
+    const localInitialStatus = gw.status === 'pending_verification' ? 'pending_verification' : 'pending';
 
-    const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${stripeKey}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
+    try {
+      await executeSql(
+        db,
+        `INSERT INTO upi_payment_orders
+          (id, account_id, plan_code, payment_type, order_ref, gateway_order_id, gateway_order_ref, gateway_mode, description, customer_name, expires_at, idempotency_key, amount_minor, currency, checkout_url, upi_intent_url, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'plan_upgrade', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?)`,
+        [
+          localOrderId,
+          req.account!.id,
+          plan.code,
+          orderRef,
+          gw.gatewayOrderId,
+          gw.gatewayOrderRef,
+          gw.mode,
+          description,
+          customerName,
+          gw.expiresAt,
+          idempotencyKey,
+          gw.amountMinor,
+          gw.checkoutUrl,
+          gw.upiIntentUrl,
+          localInitialStatus,
+          now,
+          now,
+        ]
+      );
+      logPaymentEvent('payment.database_saved', {
+        accountId: req.account!.id,
+        localOrderId,
+        orderRef,
+        gatewayOrderId: gw.gatewayOrderId,
+        gatewayOrderRef: gw.gatewayOrderRef,
+        amountMinor: gw.amountMinor,
+        status: localInitialStatus,
+      });
+    } catch (err) {
+      logPaymentEvent(
+        'payment.creation_failed',
+        {
+          accountId: req.account!.id,
+          localOrderId,
+          orderRef,
+          gatewayOrderId: gw.gatewayOrderId,
+          reason: err instanceof Error ? err.message : 'database_insert_failed',
+        },
+        'error'
+      );
+      return res.status(500).json({
+        error: 'database_error',
+        message: 'Gateway order was created, but saving the payment record failed. Please retry.',
+      });
+    }
+
+    await recordAuditEvent(db, {
+      accountId: req.account!.id,
+      actorEmail: req.account!.email,
+      action: 'billing.upi_order_created',
+      resourceType: 'upi_payment_order',
+      resourceId: localOrderId,
+      ipAddress: getClientIp(req),
+      metadata: {
+        orderRef,
+        gatewayOrderId: gw.gatewayOrderId,
+        gatewayOrderRef: gw.gatewayOrderRef,
+        planCode: plan.code,
+        amountMinor: gw.amountMinor,
+        mode: gw.mode,
       },
-      body: params.toString(),
     });
-    const session = (await stripeRes.json()) as { url?: string; error?: { message?: string } };
-    if (!stripeRes.ok || !session.url) {
-      return res.status(502).json({
-        error: 'stripe_error',
-        message: session.error?.message || 'Unable to create Stripe checkout session.',
+
+    return res.status(gw.idempotentReplay ? 200 : 201).json({
+      pendingOrder: {
+        id: localOrderId,
+        orderRef,
+        gatewayOrderId: gw.gatewayOrderId,
+        gatewayOrderRef: gw.gatewayOrderRef,
+        planCode: plan.code,
+        paymentType: 'plan_upgrade',
+        amountMinor: gw.amountMinor,
+        currency: 'INR',
+        status: localInitialStatus,
+        checkoutUrl: gw.checkoutUrl,
+        upiIntentUrl: gw.upiIntentUrl,
+        expiresAt: gw.expiresAt,
+        mode: gw.mode,
+      },
+      checkoutUrl: gw.checkoutUrl,
+      upiIntentUrl: gw.upiIntentUrl,
+      idempotentReplay: gw.idempotentReplay,
+      paymentWebhookUrl: '/api/webhooks/payments',
+      message: gw.checkoutUrl
+        ? `UPI checkout order ${orderRef}${gw.gatewayOrderRef ? ` (${gw.gatewayOrderRef})` : ''} created. Complete payment on Sandeep UPI Gateway.`
+        : `UPI payment order ${orderRef} created in ${gw.mode} mode.`,
+    });
+  });
+
+  // Create preset or custom INR payment request via Sandeep UPI Gateway ("Pay Now")
+  router.post('/billing/payments', async (req, res) => {
+    const schema = z.object({
+      amountRupees: z.union([z.number(), z.string()]).optional(),
+      amountMinor: z.number().optional(),
+      description: z.string().trim().max(120).optional(),
+      customerName: z.string().trim().max(100).optional(),
+      idempotencyKey: z.string().trim().max(100).optional(),
+      expiresInMinutes: z.number().int().min(5).max(43200).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'validation_error',
+        message: parsed.error.issues[0]?.message || 'Invalid payment request payload.',
       });
     }
-    return res.json({ checkoutUrl: session.url });
+
+    const body = parsed.data;
+    if (body.amountMinor !== undefined && body.amountRupees !== undefined) {
+      const minorCheck = validateAmountMinor(body.amountMinor);
+      const rupeeCheck = parseRupeesToPaise(body.amountRupees);
+      if (!minorCheck.ok) {
+        return res.status(400).json({ error: 'invalid_amount', message: minorCheck.message });
+      }
+      if (!rupeeCheck.ok) {
+        return res.status(400).json({ error: 'invalid_amount', message: rupeeCheck.message });
+      }
+      if (minorCheck.amountMinor !== rupeeCheck.amountMinor) {
+        return res.status(400).json({
+          error: 'amount_mismatch',
+          message: 'Provided amountMinor and amountRupees do not match.',
+        });
+      }
+    }
+
+    let amountMinor: number;
+    if (body.amountMinor !== undefined) {
+      const check = validateAmountMinor(body.amountMinor);
+      if (!check.ok) {
+        return res.status(400).json({ error: 'invalid_amount', message: check.message });
+      }
+      amountMinor = check.amountMinor;
+    } else if (body.amountRupees !== undefined) {
+      const check = parseRupeesToPaise(body.amountRupees);
+      if (!check.ok) {
+        return res.status(400).json({ error: 'invalid_amount', message: check.message });
+      }
+      amountMinor = check.amountMinor;
+    } else {
+      return res.status(400).json({
+        error: 'invalid_amount',
+        message: 'Provide payment amount in rupees (amountRupees) or paise (amountMinor).',
+      });
+    }
+
+    const headerIdem =
+      typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : undefined;
+    const providedIdem = body.idempotencyKey ?? headerIdem;
+    if (providedIdem && !sanitizeIdempotencyKey(providedIdem)) {
+      return res.status(400).json({
+        error: 'invalid_idempotency_key',
+        message: 'Idempotency-Key must be 8-100 characters matching [A-Za-z0-9._:-].',
+      });
+    }
+    const sanitizedClientIdem = sanitizeIdempotencyKey(providedIdem);
+
+    if (sanitizedClientIdem) {
+      const existing = await queryOne<{
+        id: string;
+        plan_code: string;
+        payment_type: string;
+        order_ref: string;
+        gateway_order_id: string | null;
+        gateway_order_ref: string | null;
+        gateway_mode: string | null;
+        description: string | null;
+        customer_name: string | null;
+        expires_at: string | null;
+        amount_minor: number;
+        currency: string;
+        checkout_url: string | null;
+        upi_intent_url: string | null;
+        status: string;
+        created_at: string;
+        updated_at: string;
+      }>(
+        db,
+        `SELECT id, plan_code, payment_type, order_ref, gateway_order_id, gateway_order_ref, gateway_mode, description, customer_name, expires_at, amount_minor, currency, checkout_url, upi_intent_url, status, created_at, updated_at
+         FROM upi_payment_orders WHERE idempotency_key = ? AND account_id = ?`,
+        [sanitizedClientIdem, req.account!.id]
+      );
+      if (existing) {
+        if (existing.amount_minor !== amountMinor) {
+          return res.status(409).json({
+            error: 'idempotency_conflict',
+            message: 'This Idempotency-Key was already used for a different payment amount.',
+          });
+        }
+        return res.status(200).json({
+          payment: {
+            id: existing.id,
+            orderRef: existing.order_ref,
+            gatewayOrderId: existing.gateway_order_id,
+            gatewayOrderRef: existing.gateway_order_ref,
+            customerId: req.account!.id,
+            customerName: existing.customer_name,
+            description: existing.description,
+            amountMinor: existing.amount_minor,
+            amountRupees: (existing.amount_minor / 100).toFixed(2),
+            currency: existing.currency,
+            status: existing.status,
+            paymentType: existing.payment_type,
+            checkoutUrl: existing.checkout_url,
+            upiIntentUrl: existing.upi_intent_url,
+            expiresAt: existing.expires_at,
+            mode: existing.gateway_mode,
+            createdAt: existing.created_at,
+            updatedAt: existing.updated_at,
+          },
+          checkoutUrl: existing.checkout_url,
+          upiIntentUrl: existing.upi_intent_url,
+          idempotentReplay: true,
+          message: `Existing payment order ${existing.order_ref} returned.`,
+        });
+      }
+    }
+
+    const currentSub = await queryOne<{ plan_code: string }>(
+      db,
+      `SELECT plan_code FROM subscriptions WHERE account_id = ?`,
+      [req.account!.id]
+    );
+    const fkPlanCode = currentSub?.plan_code || 'free';
+    const localOrderId = generateId('pay');
+    const orderRef = generateSafeOrderRef('SA');
+    const idempotencyKey = sanitizedClientIdem || `sa_${localOrderId}`;
+    const customerName = body.customerName?.trim() || req.account!.name || 'Customer';
+    const description =
+      body.description?.trim() || `Sandeep Auth UPI Payment (₹${(amountMinor / 100).toFixed(2)})`;
+
+    logPaymentEvent('payment.creation_initiated', {
+      accountId: req.account!.id,
+      paymentType: 'custom_payment',
+      amountMinor,
+    });
+    logPaymentEvent('payment.order_id_generated', {
+      accountId: req.account!.id,
+      localOrderId,
+      orderRef,
+      amountMinor,
+    });
+
+    const gwRes = await createGatewayOrder({
+      accountId: req.account!.id,
+      localOrderId,
+      orderRef,
+      idempotencyKey,
+      amountMinor,
+      description,
+      customerName,
+      expiresInMinutes: body.expiresInMinutes ?? 60,
+    });
+
+    if (!gwRes.ok) {
+      return res.status(gwRes.httpStatus).json({
+        error: gwRes.code,
+        message: gwRes.message,
+      });
+    }
+
+    const gw = gwRes.data;
+    const now = new Date().toISOString();
+    const localInitialStatus = gw.status === 'pending_verification' ? 'pending_verification' : 'pending';
+
+    try {
+      await executeSql(
+        db,
+        `INSERT INTO upi_payment_orders
+          (id, account_id, plan_code, payment_type, order_ref, gateway_order_id, gateway_order_ref, gateway_mode, description, customer_name, expires_at, idempotency_key, amount_minor, currency, checkout_url, upi_intent_url, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'custom_payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?)`,
+        [
+          localOrderId,
+          req.account!.id,
+          fkPlanCode,
+          orderRef,
+          gw.gatewayOrderId,
+          gw.gatewayOrderRef,
+          gw.mode,
+          description,
+          customerName,
+          gw.expiresAt,
+          idempotencyKey,
+          gw.amountMinor,
+          gw.checkoutUrl,
+          gw.upiIntentUrl,
+          localInitialStatus,
+          now,
+          now,
+        ]
+      );
+      logPaymentEvent('payment.database_saved', {
+        accountId: req.account!.id,
+        localOrderId,
+        orderRef,
+        gatewayOrderId: gw.gatewayOrderId,
+        gatewayOrderRef: gw.gatewayOrderRef,
+        amountMinor: gw.amountMinor,
+        status: localInitialStatus,
+      });
+    } catch (err) {
+      logPaymentEvent(
+        'payment.creation_failed',
+        {
+          accountId: req.account!.id,
+          localOrderId,
+          orderRef,
+          gatewayOrderId: gw.gatewayOrderId,
+          reason: err instanceof Error ? err.message : 'database_insert_failed',
+        },
+        'error'
+      );
+      return res.status(500).json({
+        error: 'database_error',
+        message: 'Gateway order created, but failed to persist payment record in database.',
+      });
+    }
+
+    await recordAuditEvent(db, {
+      accountId: req.account!.id,
+      actorEmail: req.account!.email,
+      action: 'billing.upi_payment_created',
+      resourceType: 'upi_payment_order',
+      resourceId: localOrderId,
+      ipAddress: getClientIp(req),
+      metadata: {
+        orderRef,
+        gatewayOrderId: gw.gatewayOrderId,
+        gatewayOrderRef: gw.gatewayOrderRef,
+        amountMinor: gw.amountMinor,
+        mode: gw.mode,
+      },
+    });
+
+    return res.status(gw.idempotentReplay ? 200 : 201).json({
+      payment: {
+        id: localOrderId,
+        orderRef,
+        gatewayOrderId: gw.gatewayOrderId,
+        gatewayOrderRef: gw.gatewayOrderRef,
+        customerId: req.account!.id,
+        customerName,
+        description,
+        amountMinor: gw.amountMinor,
+        amountRupees: (gw.amountMinor / 100).toFixed(2),
+        currency: 'INR',
+        status: localInitialStatus,
+        paymentType: 'custom_payment',
+        checkoutUrl: gw.checkoutUrl,
+        upiIntentUrl: gw.upiIntentUrl,
+        expiresAt: gw.expiresAt,
+        mode: gw.mode,
+        createdAt: now,
+        updatedAt: now,
+      },
+      checkoutUrl: gw.checkoutUrl,
+      upiIntentUrl: gw.upiIntentUrl,
+      idempotentReplay: gw.idempotentReplay,
+      paymentWebhookUrl: '/api/webhooks/payments',
+      message: gw.checkoutUrl
+        ? `Payment request ${orderRef}${gw.gatewayOrderRef ? ` (${gw.gatewayOrderRef})` : ''} created for ₹${(gw.amountMinor / 100).toFixed(2)}.`
+        : `Test payment order ${orderRef} created for ₹${(gw.amountMinor / 100).toFixed(2)} (${gw.mode} mode).`,
+    });
+  });
+
+  // Developer submits UPI Transaction Reference / UTR ID to confirm payment for settlement verification
+  router.post('/billing/orders/:orderId/confirm', async (req, res) => {
+    const schema = z.object({
+      transactionId: z
+        .string()
+        .trim()
+        .min(6, 'Enter a valid UPI Transaction ID / UTR (minimum 6 characters).')
+        .max(120),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'validation_error',
+        message: parsed.error.issues[0]?.message || 'Valid UPI Transaction ID / UTR is required.',
+      });
+    }
+
+    const order = await queryOne<{
+      id: string;
+      account_id: string;
+      plan_code: string;
+      payment_type: string | null;
+      order_ref: string;
+      gateway_order_id: string | null;
+      amount_minor: number;
+      currency: string;
+      status: string;
+    }>(
+      db,
+      `SELECT id, account_id, plan_code, payment_type, order_ref, gateway_order_id, amount_minor, currency, status
+       FROM upi_payment_orders WHERE id = ? AND account_id = ?`,
+      [req.params.orderId, req.account!.id]
+    );
+    if (!order) {
+      return res.status(404).json({ error: 'not_found', message: 'Payment order not found.' });
+    }
+    if (order.status === 'paid') {
+      return res.status(409).json({ error: 'already_paid', message: 'This payment order is already confirmed and paid.' });
+    }
+
+    const duplicateUtr = await queryOne<{ id: string }>(
+      db,
+      `SELECT id FROM upi_payment_orders WHERE transaction_id = ? AND id != ? AND status IN ('paid', 'needs_review')`,
+      [parsed.data.transactionId, order.id]
+    );
+    if (duplicateUtr) {
+      return res.status(409).json({
+        error: 'duplicate_transaction_id',
+        message: 'This UPI Transaction ID / UTR is already associated with another payment order.',
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    await executeSql(
+      db,
+      `UPDATE upi_payment_orders SET transaction_id = ?, status = 'needs_review', updated_at = ? WHERE id = ? AND status != 'paid'`,
+      [parsed.data.transactionId, nowIso, order.id]
+    );
+
+    await recordAuditEvent(db, {
+      accountId: req.account!.id,
+      actorEmail: req.account!.email,
+      action: 'billing.payment_reference_submitted',
+      resourceType: 'upi_payment_order',
+      resourceId: order.id,
+      ipAddress: getClientIp(req),
+      metadata: { orderRef: order.order_ref, transactionId: parsed.data.transactionId },
+    });
+
+    return res.json({
+      submitted: true,
+      orderId: order.id,
+      orderRef: order.order_ref,
+      transactionId: parsed.data.transactionId,
+      status: 'needs_review',
+      paid: false,
+      message: `UPI reference ${parsed.data.transactionId} recorded for ${order.order_ref}. Verification is queued for settlement confirmation.`,
+    });
+  });
+
+  async function syncSingleGatewayOrder(
+    order: {
+      id: string;
+      account_id: string;
+      order_ref: string;
+      gateway_order_id: string | null;
+      gateway_order_ref: string | null;
+      payment_type: string | null;
+      status: string;
+      amount_minor: number;
+      currency: string;
+      plan_code: string;
+      transaction_id: string | null;
+      checkout_url: string | null;
+      verified_at: string | null;
+    },
+    clientIp: string
+  ) {
+    let justSettled = false;
+
+    if (order.gateway_order_id && order.status !== 'paid') {
+      const poll = await pollGatewayOrderStatus(order.gateway_order_id);
+      if (poll.ok) {
+        const d = poll.data;
+        if (d.gatewayOrderRef && !order.gateway_order_ref) {
+          await executeSql(
+            db,
+            `UPDATE upi_payment_orders SET gateway_order_ref = ?, updated_at = ? WHERE id = ?`,
+            [d.gatewayOrderRef, new Date().toISOString(), order.id]
+          );
+          order.gateway_order_ref = d.gatewayOrderRef;
+        }
+
+        if (['paid', 'succeeded', 'completed', 'settled'].includes(d.status)) {
+          const amountMatches = d.amountMinor === null || d.amountMinor === order.amount_minor;
+          if (amountMatches && d.currency === order.currency) {
+            await settleVerifiedUpiOrder({
+              order,
+              verifiedBy: 'upi_gateway_verified',
+              transactionId: d.providerTransactionId,
+              ipAddress: clientIp,
+            });
+            order.status = 'paid';
+            order.verified_at = d.paidAt || new Date().toISOString();
+            if (d.providerTransactionId) order.transaction_id = d.providerTransactionId;
+            justSettled = true;
+          } else {
+            await executeSql(
+              db,
+              `UPDATE upi_payment_orders SET status = 'needs_review', error_message = ?, updated_at = ? WHERE id = ? AND status != 'paid'`,
+              ['Gateway amount or currency mismatch detected during status check.', new Date().toISOString(), order.id]
+            );
+            order.status = 'needs_review';
+          }
+        } else if (d.status === 'expired') {
+          await executeSql(
+            db,
+            `UPDATE upi_payment_orders SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ? AND status != 'paid'`,
+            ['Order expired on Sandeep UPI Gateway.', new Date().toISOString(), order.id]
+          );
+          order.status = 'failed';
+        } else if (['pending', 'pending_verification', 'needs_review', 'failed'].includes(d.status)) {
+          await executeSql(
+            db,
+            `UPDATE upi_payment_orders SET status = ?, transaction_id = COALESCE(?, transaction_id), updated_at = ? WHERE id = ? AND status != 'paid'`,
+            [d.status, d.providerTransactionId, new Date().toISOString(), order.id]
+          );
+          order.status = d.status;
+          if (d.providerTransactionId) order.transaction_id = d.providerTransactionId;
+        }
+      }
+    }
+
+    return { order, justSettled };
+  }
+
+  router.get('/billing/orders/by-ref/:orderRef/status', async (req, res) => {
+    const ref = String(req.params.orderRef || '').trim();
+    if (!ref) {
+      return res.status(400).json({ error: 'validation_error', message: 'Order reference is required.' });
+    }
+    const order = await queryOne<{
+      id: string;
+      account_id: string;
+      order_ref: string;
+      gateway_order_id: string | null;
+      gateway_order_ref: string | null;
+      payment_type: string | null;
+      status: string;
+      amount_minor: number;
+      currency: string;
+      plan_code: string;
+      transaction_id: string | null;
+      checkout_url: string | null;
+      verified_at: string | null;
+    }>(
+      db,
+      `SELECT id, account_id, order_ref, gateway_order_id, gateway_order_ref, payment_type, status, amount_minor, currency, plan_code, transaction_id, checkout_url, verified_at
+       FROM upi_payment_orders
+       WHERE account_id = ? AND (order_ref = ? OR gateway_order_ref = ? OR gateway_order_id = ?)
+       ORDER BY created_at DESC LIMIT 1`,
+      [req.account!.id, ref, ref, ref]
+    );
+    if (!order) return res.status(404).json({ error: 'not_found', message: 'Order not found.' });
+
+    const synced = await syncSingleGatewayOrder(order, getClientIp(req));
+    return res.json(synced);
+  });
+
+  router.get('/billing/orders/:orderId/status', async (req, res) => {
+    const order = await queryOne<{
+      id: string;
+      account_id: string;
+      order_ref: string;
+      gateway_order_id: string | null;
+      gateway_order_ref: string | null;
+      payment_type: string | null;
+      status: string;
+      amount_minor: number;
+      currency: string;
+      plan_code: string;
+      transaction_id: string | null;
+      checkout_url: string | null;
+      verified_at: string | null;
+    }>(
+      db,
+      `SELECT id, account_id, order_ref, gateway_order_id, gateway_order_ref, payment_type, status, amount_minor, currency, plan_code, transaction_id, checkout_url, verified_at
+       FROM upi_payment_orders WHERE id = ? AND account_id = ?`,
+      [req.params.orderId, req.account!.id]
+    );
+    if (!order) return res.status(404).json({ error: 'not_found', message: 'Order not found.' });
+
+    const synced = await syncSingleGatewayOrder(order, getClientIp(req));
+    return res.json(synced);
   });
 
   return router;

@@ -298,6 +298,106 @@ const MIGRATIONS: Migration[] = [
         ('official_domain', '{"domain":"https://auth.s-d.us.ci"}', 'system', '2026-01-01T00:00:00.000Z');`,
     ],
   },
+  {
+    version: '003_upi_gateway_billing',
+    name: 'Add INR pricing column, UPI Gateway payment orders, webhook events, and Android notification logs',
+    statements: [
+      `ALTER TABLE subscription_plans ADD COLUMN price_monthly_inr_paise INTEGER NOT NULL DEFAULT 0;`,
+      `UPDATE subscription_plans SET price_monthly_inr_paise = 49900 WHERE code = 'starter' AND price_monthly_inr_paise = 0;`,
+      `UPDATE subscription_plans SET price_monthly_inr_paise = 199900 WHERE code = 'growth' AND price_monthly_inr_paise = 0;`,
+      `UPDATE subscription_plans SET price_monthly_inr_paise = 499900 WHERE code = 'business' AND price_monthly_inr_paise = 0;`,
+
+      `CREATE TABLE IF NOT EXISTS upi_payment_orders (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        plan_code TEXT NOT NULL REFERENCES subscription_plans(code),
+        order_ref TEXT NOT NULL UNIQUE,
+        gateway_order_id TEXT UNIQUE,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        amount_minor INTEGER NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'INR',
+        checkout_url TEXT,
+        upi_intent_url TEXT,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'pending_verification', 'needs_review', 'paid', 'failed')),
+        provider_code TEXT,
+        transaction_id TEXT,
+        verified_by TEXT,
+        verified_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_upi_orders_account ON upi_payment_orders(account_id, created_at);`,
+      `CREATE INDEX IF NOT EXISTS idx_upi_orders_status ON upi_payment_orders(status);`,
+
+      `CREATE TABLE IF NOT EXISTS payment_webhook_events (
+        id TEXT PRIMARY KEY,
+        event_id TEXT NOT NULL UNIQUE,
+        event_type TEXT NOT NULL CHECK (event_type IN ('payment.succeeded', 'payment.failed', 'payment.pending')),
+        order_ref TEXT NOT NULL,
+        amount_minor INTEGER NOT NULL,
+        currency TEXT NOT NULL,
+        transaction_id TEXT,
+        provider_code TEXT,
+        merchant_account_id TEXT,
+        recorded_status TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_payment_webhooks_order ON payment_webhook_events(order_ref);`,
+
+      `CREATE TABLE IF NOT EXISTS android_notification_events (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL CHECK (source IN ('google_pay', 'bank_sms', 'test')),
+        title TEXT,
+        message TEXT NOT NULL,
+        sender TEXT,
+        app TEXT,
+        received_at TEXT,
+        matched_order_ref TEXT,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );`,
+    ],
+  },
+  {
+    version: '004_three_day_trial_autopay',
+    name: 'Add 3-day free trial and UPI AutoPay mandate columns to subscriptions and orders',
+    statements: [
+      `ALTER TABLE subscriptions ADD COLUMN is_trial INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE subscriptions ADD COLUMN trial_started_at TEXT;`,
+      `ALTER TABLE subscriptions ADD COLUMN trial_ends_at TEXT;`,
+      `ALTER TABLE subscriptions ADD COLUMN trial_used INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE subscriptions ADD COLUMN auto_pay_enabled INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE subscriptions ADD COLUMN auto_pay_upi_id TEXT;`,
+      `ALTER TABLE subscriptions ADD COLUMN auto_pay_mandate_ref TEXT;`,
+      `ALTER TABLE upi_payment_orders ADD COLUMN is_autopay INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE upi_payment_orders ADD COLUMN mandate_ref TEXT;`,
+    ],
+  },
+  {
+    version: '005_gateway_payment_orders',
+    name: 'Add gateway orderRef, payment_type, mode, description, customer_name, expires_at, and error_message to upi_payment_orders',
+    statements: [
+      `ALTER TABLE upi_payment_orders ADD COLUMN payment_type TEXT NOT NULL DEFAULT 'plan_upgrade';`,
+      `ALTER TABLE upi_payment_orders ADD COLUMN gateway_order_ref TEXT;`,
+      `ALTER TABLE upi_payment_orders ADD COLUMN gateway_mode TEXT;`,
+      `ALTER TABLE upi_payment_orders ADD COLUMN description TEXT;`,
+      `ALTER TABLE upi_payment_orders ADD COLUMN customer_name TEXT;`,
+      `ALTER TABLE upi_payment_orders ADD COLUMN expires_at TEXT;`,
+      `ALTER TABLE upi_payment_orders ADD COLUMN error_message TEXT;`,
+      `CREATE INDEX IF NOT EXISTS idx_upi_orders_gateway_ref ON upi_payment_orders(gateway_order_ref);`,
+    ],
+  },
+  {
+    version: '006_golden_prime_1h_plan',
+    name: 'Seed ₹1 Golden Prime 1-hour subscription tier',
+    statements: [
+      `INSERT OR IGNORE INTO subscription_plans
+        (id, code, name, audience, price_monthly_cents, price_monthly_inr_paise, project_limit, monthly_mau_limit, api_request_limit, storage_limit_bytes, features_json)
+       VALUES
+        ('plan_prime_1h', 'prime_1h', 'Prime (1 Hour)', '1-Hour Golden Prime Pass · Instant ₹1 Access', 1, 100, 50, 250000, 3000000, 21474836480,
+         '["1-Hour Full Golden Prime Access","50 Projects","250,000 Monthly Active Users","3M API Requests/mo","20 GB Private File Vault","Auto-expires after 1 hour"]');`,
+    ],
+  },
 ];
 
 export async function runMigrations(db: Client): Promise<{ applied: string[] }> {
