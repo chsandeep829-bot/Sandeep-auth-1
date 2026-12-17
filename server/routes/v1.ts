@@ -19,8 +19,10 @@ import {
 import { recordAuditEvent, recordAuthRequest } from '../audit.ts';
 import { dispatchTransactionalEmail } from '../email.ts';
 import { dispatchProjectWebhooks } from '../webhooks.ts';
+import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
 
 function loadFirebaseWebApiKey(): string | null {
+  if (firebaseConfig?.apiKey) return firebaseConfig.apiKey;
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (!fs.existsSync(cfgPath)) return null;

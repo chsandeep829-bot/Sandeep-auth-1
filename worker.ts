@@ -9,10 +9,22 @@ const bridgeApp = express();
 let appPromise: ReturnType<typeof createApp> | undefined;
 
 bridgeApp.use((req, res, next) => {
-  appPromise ??= createApp();
+  appPromise ??= createApp().catch((err) => {
+    appPromise = undefined;
+    throw err;
+  });
   void appPromise
     .then(({ app }) => app(req, res, next))
     .catch(next);
+});
+
+bridgeApp.use((err: Error, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(err);
+  console.error('Worker bridge error:', err?.message || err);
+  return res.status(500).json({
+    error: 'internal_server_error',
+    message: err?.message || 'An unexpected server error occurred.',
+  });
 });
 
 // The Node HTTP bridge is initialized globally; actual DB work is lazy per event.

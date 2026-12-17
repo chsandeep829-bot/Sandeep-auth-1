@@ -1490,3 +1490,72 @@ test('Per-project authentication provider toggles (Google Sign-In, Email & Passw
     if (fs.existsSync(providersTmpDb)) fs.unlinkSync(providersTmpDb);
   }
 });
+
+test('Google Auth (/api/account/google-auth) creates account, handles re-login, and falls back to firebaseIdToken', async () => {
+  const gTmpDb = path.join(os.tmpdir(), `sandeep-auth-google-test-${Date.now()}.db`);
+  const { app } = await createApp(`file:${gTmpDb}`);
+  const appHttp = http.createServer(app);
+  await new Promise<void>((resolve) => appHttp.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = appHttp.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.toString();
+    if (urlStr === 'https://www.googleapis.com/oauth2/v3/userinfo') {
+      const authHdr = new Headers(init?.headers).get('Authorization');
+      if (authHdr === 'Bearer ya29.valid_google_access') {
+        return new Response(
+          JSON.stringify({ email: 'new.google.user@example.com', email_verified: true, name: 'Google User' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ error: 'invalid_token' }), { status: 401 });
+    }
+    if (urlStr.startsWith('https://identitytoolkit.googleapis.com/v1/accounts:lookup')) {
+      return new Response(
+        JSON.stringify({
+          users: [{ email: 'chsandeep829@gmail.com', emailVerified: true, displayName: 'Sandeep Admin' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    // 1. First-time sign-in with Google accessToken creates developer account cleanly
+    const first = await requestJson(baseUrl, 'POST', '/api/account/google-auth', {
+      accessToken: 'ya29.valid_google_access',
+      rememberMe: true,
+    });
+    assert.equal(first.status, 200);
+    assert.equal(first.data.account.email, 'new.google.user@example.com');
+    assert.equal(first.data.account.role, 'developer');
+    assert.ok(first.data.accessToken);
+    assert.ok(first.data.refreshToken);
+
+    // 2. Subsequent sign-in with same email updates session cleanly
+    const second = await requestJson(baseUrl, 'POST', '/api/account/google-auth', {
+      accessToken: 'ya29.valid_google_access',
+      rememberMe: true,
+    });
+    assert.equal(second.status, 200);
+    assert.equal(second.data.account.id, first.data.account.id);
+
+    // 3. Stale/rejected accessToken falls back to firebaseIdToken & assigns admin role for allowlisted email
+    const fallbackAdmin = await requestJson(baseUrl, 'POST', '/api/account/google-auth', {
+      accessToken: 'ya29.expired_token_trigger_fallback',
+      firebaseIdToken: 'firebase_id_token_valid_12345',
+      rememberMe: true,
+    });
+    assert.equal(fallbackAdmin.status, 200);
+    assert.equal(fallbackAdmin.data.account.email, 'chsandeep829@gmail.com');
+    assert.equal(fallbackAdmin.data.account.role, 'admin');
+    assert.ok(fallbackAdmin.data.accessToken);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await new Promise<void>((resolve) => appHttp.close(() => resolve()));
+    if (fs.existsSync(gTmpDb)) fs.unlinkSync(gTmpDb);
+  }
+});

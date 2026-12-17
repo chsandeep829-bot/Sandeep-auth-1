@@ -159,7 +159,7 @@ const rateBuckets = new Map<string, RateBucket>();
 
 export function createRateLimiter(options: { windowMs: number; max: number; keyPrefix: string }) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
     const key = `${options.keyPrefix}:${ip}`;
     const now = Date.now();
     const existing = rateBuckets.get(key);
@@ -181,9 +181,13 @@ export function createRateLimiter(options: { windowMs: number; max: number; keyP
 }
 
 export function getClientIp(req: Request): string {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim().length > 0) {
+    return cfIp.trim();
+  }
   const fwd = req.headers['x-forwarded-for'];
   if (typeof fwd === 'string' && fwd.length > 0) {
     return fwd.split(',')[0].trim();
   }
-  return req.ip || req.socket.remoteAddress || '127.0.0.1';
+  return req.ip || req.socket?.remoteAddress || '127.0.0.1';
 }

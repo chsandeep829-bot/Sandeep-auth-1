@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Request, type Response, type NextFunction } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Client } from '@libsql/client';
@@ -19,8 +19,16 @@ import {
 import { recordAuditEvent } from '../audit.ts';
 import { dispatchTransactionalEmail } from '../email.ts';
 import { requireAccountAuth } from '../middleware.ts';
+import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
+
+function asyncRoute(fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
 
 function loadFirebaseWebApiKey(): string | null {
+  if (firebaseConfig?.apiKey) return firebaseConfig.apiKey;
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (!fs.existsSync(cfgPath)) return null;
@@ -140,7 +148,7 @@ export function createAccountRouter(db: Client): Router {
     return { accessToken, refreshToken, sessionId, expiresAt };
   }
 
-  router.post('/register', authLimiter, async (req, res) => {
+  router.post('/register', authLimiter, asyncRoute(async (req, res) => {
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'validation_error', message: parsed.error.issues[0]?.message || 'Invalid input' });
@@ -236,9 +244,9 @@ export function createAccountRouter(db: Client): Router {
       ...session,
       emailDelivery: emailResult,
     });
-  });
+  }));
 
-  router.post('/login', authLimiter, async (req, res) => {
+  router.post('/login', authLimiter, asyncRoute(async (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'validation_error', message: 'Valid email and password are required.' });
@@ -296,73 +304,116 @@ export function createAccountRouter(db: Client): Router {
       },
       ...session,
     });
-  });
+  }));
 
-  // Google Workspace / Firebase OAuth sign-in verified server-side against Google UserInfo
-  router.post('/google-auth', authLimiter, async (req, res) => {
+  // Google Workspace / Firebase OAuth sign-in verified server-side against Google identity endpoints
+  router.post('/google-auth', authLimiter, asyncRoute(async (req, res) => {
     const parsed = googleAuthSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'validation_error', message: 'Google access token is required.' });
     }
 
-    let googleProfile: { email?: string; email_verified?: boolean | string; name?: string };
-    try {
-      if (parsed.data.accessToken) {
+    let googleProfile: { email?: string; email_verified?: boolean | string; name?: string } | null = null;
+    let lastVerifyStatus: 401 | 502 | 503 = 401;
+    let lastVerifyMessage = 'Failed to verify Google session token.';
+    let reachedEndpoint = false;
+
+    // Try each supplied Google credential in order (accessToken -> idToken -> firebaseIdToken)
+    if (!googleProfile && parsed.data.accessToken) {
+      try {
         const resp = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
           headers: { Authorization: `Bearer ${parsed.data.accessToken}` },
         });
-        if (!resp.ok) {
-          return res.status(401).json({ error: 'invalid_google_token', message: 'Failed to verify Google session token.' });
+        reachedEndpoint = true;
+        if (resp.ok) {
+          const info = (await resp.json()) as { email?: string; email_verified?: boolean; name?: string };
+          if (info.email) {
+            googleProfile = info;
+          }
+        } else {
+          lastVerifyStatus = 401;
+          lastVerifyMessage = 'Failed to verify Google session token.';
         }
-        googleProfile = (await resp.json()) as { email?: string; email_verified?: boolean; name?: string };
-      } else if (parsed.data.idToken) {
+      } catch {
+        lastVerifyStatus = 502;
+        lastVerifyMessage = 'Could not reach Google identity endpoint.';
+      }
+    }
+
+    if (!googleProfile && parsed.data.idToken) {
+      try {
         const resp = await fetch(
           `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(parsed.data.idToken)}`
         );
-        if (!resp.ok) {
-          return res.status(401).json({ error: 'invalid_google_token', message: 'Failed to verify Google ID token.' });
+        reachedEndpoint = true;
+        if (resp.ok) {
+          const info = (await resp.json()) as {
+            email?: string;
+            email_verified?: boolean | string;
+            name?: string;
+          };
+          if (info.email) {
+            googleProfile = {
+              email: info.email,
+              email_verified: info.email_verified === true || info.email_verified === 'true',
+              name: info.name,
+            };
+          }
+        } else {
+          lastVerifyStatus = 401;
+          lastVerifyMessage = 'Failed to verify Google ID token.';
         }
-        const info = (await resp.json()) as {
-          email?: string;
-          email_verified?: boolean | string;
-          name?: string;
-        };
-        googleProfile = {
-          email: info.email,
-          email_verified: info.email_verified === true || info.email_verified === 'true',
-          name: info.name,
-        };
-      } else {
-        const firebaseApiKey = loadFirebaseWebApiKey();
-        if (!firebaseApiKey) {
+      } catch {
+        lastVerifyStatus = 502;
+        lastVerifyMessage = 'Could not reach Google identity endpoint.';
+      }
+    }
+
+    if (!googleProfile && parsed.data.firebaseIdToken) {
+      const firebaseApiKey = loadFirebaseWebApiKey();
+      if (!firebaseApiKey) {
+        if (!reachedEndpoint) {
           return res.status(503).json({ error: 'google_auth_unavailable', message: 'Firebase client configuration missing.' });
         }
-        const resp = await fetch(
-          `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ idToken: parsed.data.firebaseIdToken }),
+      } else {
+        try {
+          const resp = await fetch(
+            `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ idToken: parsed.data.firebaseIdToken }),
+            }
+          );
+          reachedEndpoint = true;
+          if (resp.ok) {
+            const lookup = (await resp.json()) as {
+              users?: Array<{ email?: string; emailVerified?: boolean; displayName?: string }>;
+            };
+            const u = lookup.users?.[0];
+            if (u?.email) {
+              googleProfile = {
+                email: u.email,
+                email_verified: Boolean(u.emailVerified),
+                name: u.displayName,
+              };
+            }
+          } else {
+            lastVerifyStatus = 401;
+            lastVerifyMessage = 'Failed to verify Firebase Google token.';
           }
-        );
-        if (!resp.ok) {
-          return res.status(401).json({ error: 'invalid_google_token', message: 'Failed to verify Firebase Google token.' });
+        } catch {
+          lastVerifyStatus = 502;
+          lastVerifyMessage = 'Could not reach Google identity endpoint.';
         }
-        const lookup = (await resp.json()) as {
-          users?: Array<{ email?: string; emailVerified?: boolean; displayName?: string }>;
-        };
-        const u = lookup.users?.[0];
-        if (!u?.email) {
-          return res.status(401).json({ error: 'invalid_google_token', message: 'Firebase account lookup returned no user.' });
-        }
-        googleProfile = {
-          email: u.email,
-          email_verified: Boolean(u.emailVerified),
-          name: u.displayName,
-        };
       }
-    } catch {
-      return res.status(502).json({ error: 'google_verification_failed', message: 'Could not reach Google identity endpoint.' });
+    }
+
+    if (!googleProfile) {
+      return res.status(lastVerifyStatus).json({
+        error: lastVerifyStatus === 502 ? 'google_verification_failed' : 'invalid_google_token',
+        message: lastVerifyMessage,
+      });
     }
 
     if (!googleProfile.email) {
@@ -386,43 +437,90 @@ export function createAccountRouter(db: Client): Router {
     if (!account) {
       const accountId = generateId('acc');
       const periodEnd = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
-      await withTransaction(db, async (tx) => {
-        await executeSql(
-          tx,
-          `INSERT INTO accounts (id, email, name, password_hash, auth_provider, role, status, email_verified, last_login_at, created_at, updated_at)
-           VALUES (?, ?, ?, NULL, 'google', ?, 'active', ?, ?, ?, ?)`,
-          [accountId, email, displayName, role, googleProfile.email_verified ? 1 : 0, now, now, now]
-        );
-        await executeSql(
-          tx,
-          `INSERT INTO user_preferences (account_id, theme, email_notifications, security_alerts, updated_at) VALUES (?, 'dark', 1, 1, ?)`,
-          [accountId, now]
-        );
-        await executeSql(
-          tx,
-          `INSERT INTO subscriptions (id, account_id, plan_code, status, current_period_start, current_period_end, updated_at)
-           VALUES (?, ?, 'free', 'active', ?, ?, ?)`,
-          [generateId('sub'), accountId, now, periodEnd, now]
-        );
-      });
-      account = {
-        id: accountId,
-        email,
-        name: displayName,
-        role,
-        status: 'active',
-        email_verified: googleProfile.email_verified ? 1 : 0,
-      };
-    } else {
-      if (account.status !== 'active') {
-        return res.status(403).json({ error: 'account_suspended', message: 'This account has been suspended.' });
+      const verifiedInt = googleProfile.email_verified ? 1 : 0;
+
+      try {
+        await withTransaction(db, async (tx) => {
+          await executeSql(
+            tx,
+            `INSERT INTO accounts (id, email, name, password_hash, auth_provider, role, status, email_verified, last_login_at, created_at, updated_at)
+             VALUES (?, ?, ?, NULL, 'google', ?, 'active', ?, ?, ?, ?)`,
+            [accountId, email, displayName, role, verifiedInt, now, now, now]
+          );
+          await executeSql(
+            tx,
+            `INSERT OR IGNORE INTO user_preferences (account_id, theme, email_notifications, security_alerts, updated_at) VALUES (?, 'dark', 1, 1, ?)`,
+            [accountId, now]
+          );
+          await executeSql(
+            tx,
+            `INSERT OR IGNORE INTO subscriptions (id, account_id, plan_code, status, current_period_start, current_period_end, updated_at)
+             VALUES (?, ?, 'free', 'active', ?, ?, ?)`,
+            [generateId('sub'), accountId, now, periodEnd, now]
+          );
+        });
+      } catch (txErr) {
+        // Fallback if remote stateless HTTP/Worker transport rejects interactive transaction or hits race
+        const existingAfterRace = await queryOne<{
+          id: string;
+          email: string;
+          name: string;
+          role: string;
+          status: string;
+          email_verified: number;
+        }>(db, `SELECT id, email, name, role, status, email_verified FROM accounts WHERE email = ?`, [email]);
+        if (existingAfterRace) {
+          account = existingAfterRace;
+        } else {
+          await executeSql(
+            db,
+            `INSERT OR IGNORE INTO accounts (id, email, name, password_hash, auth_provider, role, status, email_verified, last_login_at, created_at, updated_at)
+             VALUES (?, ?, ?, NULL, 'google', ?, 'active', ?, ?, ?, ?)`,
+            [accountId, email, displayName, role, verifiedInt, now, now, now]
+          );
+          await executeSql(
+            db,
+            `INSERT OR IGNORE INTO user_preferences (account_id, theme, email_notifications, security_alerts, updated_at) VALUES (?, 'dark', 1, 1, ?)`,
+            [accountId, now]
+          );
+          await executeSql(
+            db,
+            `INSERT OR IGNORE INTO subscriptions (id, account_id, plan_code, status, current_period_start, current_period_end, updated_at)
+             VALUES (?, ?, 'free', 'active', ?, ?, ?)`,
+            [generateId('sub'), accountId, now, periodEnd, now]
+          );
+          if (!txErr) {
+            // noop
+          }
+        }
       }
-      await executeSql(
-        db,
-        `UPDATE accounts SET last_login_at = ?, role = ?, email_verified = MAX(email_verified, ?), updated_at = ? WHERE id = ?`,
-        [now, role, googleProfile.email_verified ? 1 : 0, now, account.id]
-      );
+
+      if (!account) {
+        account = {
+          id: accountId,
+          email,
+          name: displayName,
+          role,
+          status: 'active',
+          email_verified: verifiedInt,
+        };
+      }
     }
+
+    if (account.status !== 'active') {
+      return res.status(403).json({ error: 'account_suspended', message: 'This account has been suspended.' });
+    }
+
+    await executeSql(
+      db,
+      `UPDATE accounts
+       SET last_login_at = ?,
+           role = ?,
+           email_verified = CASE WHEN email_verified = 1 OR ? = 1 THEN 1 ELSE 0 END,
+           updated_at = ?
+       WHERE id = ?`,
+      [now, role, googleProfile.email_verified ? 1 : 0, now, account.id]
+    );
 
     const session = await issueAccountSession({ id: account.id, email: account.email, role }, req);
     if (parsed.data.rememberMe !== false) {
@@ -437,7 +535,7 @@ export function createAccountRouter(db: Client): Router {
       resourceId: session.sessionId,
       ipAddress: getClientIp(req),
       metadata: { role },
-    });
+    }).catch(() => {});
 
     return res.json({
       account: {
@@ -445,13 +543,13 @@ export function createAccountRouter(db: Client): Router {
         email: account.email,
         name: account.name,
         role,
-        emailVerified: true,
+        emailVerified: Boolean(account.email_verified || googleProfile.email_verified),
       },
       ...session,
     });
-  });
+  }));
 
-  router.post('/refresh', async (req, res) => {
+  router.post('/refresh', asyncRoute(async (req, res) => {
     const cookies = parseCookieHeader(req.headers.cookie);
     const bodyToken = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken.trim() : '';
     const refreshToken = bodyToken || cookies[REFRESH_COOKIE_NAME] || '';
@@ -512,7 +610,7 @@ export function createAccountRouter(db: Client): Router {
         emailVerified: Boolean(account.email_verified),
       },
     });
-  });
+  }));
 
   router.post('/verify-email', async (req, res) => {
     const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
