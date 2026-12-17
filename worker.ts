@@ -1,29 +1,32 @@
 import { httpServerHandler } from "cloudflare:node";
+import express from "express";
 import { createApp } from "./server.ts";
-import { getDb } from "./server/db.ts";
 import { syncExpiredTrialAndAutoPay } from "./server/billingTrial.ts";
 
-// Cloudflare's Node HTTP bridge allows the existing Express API to run
-// without changing its authentication, database, or payment route logic.
-const { app } = await createApp();
+// Do not open database connections or run migrations at module initialization.
+// Cloudflare only permits network I/O inside an event handler.
+const bridgeApp = express();
+let appPromise: ReturnType<typeof createApp> | undefined;
 
-app.get("/healthz", (_req, res) => {
-  res.status(200).json({
-    status: "ok",
-    service: "Sandeep Auth",
-    timestamp: new Date().toISOString(),
-  });
+bridgeApp.use((req, res, next) => {
+  appPromise ??= createApp();
+  void appPromise
+    .then(({ app }) => app(req, res, next))
+    .catch(next);
 });
 
-// Static frontend files are served by Cloudflare Workers Static Assets.
-// Only API paths are configured to execute this Express Worker.
-app.listen(3000);
-
+// The Node HTTP bridge is initialized globally; actual DB work is lazy per event.
+bridgeApp.listen(3000);
 const httpHandler = httpServerHandler({ port: 3000 });
 
 export default {
-  ...httpHandler,
+  fetch: httpHandler.fetch,
   scheduled(_controller: unknown, _env: unknown, ctx: { waitUntil(promise: Promise<unknown>): void }) {
-    ctx.waitUntil(syncExpiredTrialAndAutoPay(getDb()));
+    ctx.waitUntil(
+      (async () => {
+        const { db } = await (appPromise ??= createApp());
+        await syncExpiredTrialAndAutoPay(db);
+      })()
+    );
   },
 };
