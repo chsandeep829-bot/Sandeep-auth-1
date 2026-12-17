@@ -1,0 +1,6 @@
+{
+  "name": "Sandeep Auth",
+  "description": "Enterprise Authentication-as-a-Service and developer identity platform owned and developed by Sandeep Developments (https://auth.s-d.us.ci).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
