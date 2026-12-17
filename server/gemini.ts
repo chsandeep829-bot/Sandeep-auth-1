@@ -52,7 +52,7 @@ export async function summarizeSecurityEventsLowLatency(eventsSummary: string): 
   }
 
   const startedAt = Date.now();
-  const interaction = await ai.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: LOW_LATENCY_MODEL,
     input: `Analyze these real Sandeep Auth audit & authentication events and summarize security posture, anomalies, and recommended actions in 3-5 concise bullets:\n\n${eventsSummary}`,
     system_instruction: 'You are a security operations analyst for Sandeep Auth. Report only facts present in the supplied logs.',
