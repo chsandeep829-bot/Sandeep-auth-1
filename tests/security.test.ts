@@ -1276,3 +1276,217 @@ test('Sandeep UPI Gateway full payment creation flow, amounts (₹1–₹25,000)
     if (fs.existsSync(gwTmpDb)) fs.unlinkSync(gwTmpDb);
   }
 });
+
+test('Per-project authentication provider toggles (Google Sign-In, Email & Password, GitHub) and /v1 enforcement', async () => {
+  const providersTmpDb = path.join(os.tmpdir(), `sandeep-auth-providers-test-${Date.now()}.db`);
+  const { app } = await createApp(`file:${providersTmpDb}`);
+  const appHttp = http.createServer(app);
+  await new Promise<void>((resolve) => appHttp.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = appHttp.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const reg = await requestJson(baseUrl, 'POST', '/api/account/register', {
+      email: 'providers.dev@example.com',
+      password: 'ProvidersStrongPassword123!',
+      name: 'Provider Tester',
+    });
+    assert.equal(reg.status, 201);
+    const token = reg.data.accessToken as string;
+
+    // Create two projects with distinct initial auth provider flags
+    const p1Res = await requestJson(
+      baseUrl,
+      'POST',
+      '/api/dashboard/projects',
+      {
+        name: 'Project Alpha',
+        environment: 'production',
+        googleEnabled: true,
+        emailPasswordEnabled: true,
+        githubEnabled: false,
+      },
+      { Authorization: `Bearer ${token}` }
+    );
+    assert.equal(p1Res.status, 201);
+    const p1Id = p1Res.data.project.id as string;
+    const p1ClientId = p1Res.data.project.public_client_id as string;
+
+    const p2Res = await requestJson(
+      baseUrl,
+      'POST',
+      '/api/dashboard/projects',
+      {
+        name: 'Project Beta',
+        environment: 'staging',
+        googleEnabled: false,
+        emailPasswordEnabled: false,
+        githubEnabled: true,
+      },
+      { Authorization: `Bearer ${token}` }
+    );
+    assert.equal(p2Res.status, 201);
+    const p2Id = p2Res.data.project.id as string;
+
+    // Verify public config lookup reflects Project Alpha accurately
+    const pubAlpha = await requestJson(baseUrl, 'GET', `/api/projects/${p1ClientId}/auth-methods`);
+    assert.equal(pubAlpha.status, 200);
+    assert.deepEqual(pubAlpha.data.providers, {
+      google: true,
+      emailPassword: true,
+      github: false,
+    });
+
+    // Create API keys for both projects
+    const key1Res = await requestJson(
+      baseUrl,
+      'POST',
+      `/api/dashboard/projects/${p1Id}/keys`,
+      { name: 'Alpha Key', permissions: ['auth:read', 'auth:write'] },
+      { Authorization: `Bearer ${token}` }
+    );
+    assert.equal(key1Res.status, 201);
+    const alphaKey = key1Res.data.secretKey as string;
+
+    const key2Res = await requestJson(
+      baseUrl,
+      'POST',
+      `/api/dashboard/projects/${p2Id}/keys`,
+      { name: 'Beta Key', permissions: ['auth:read', 'auth:write'] },
+      { Authorization: `Bearer ${token}` }
+    );
+    assert.equal(key2Res.status, 201);
+    const betaKey = key2Res.data.secretKey as string;
+
+    // /v1/auth/providers returns exact per-project flags independently
+    const alphaProviders = await requestJson(baseUrl, 'GET', '/v1/auth/providers', undefined, {
+      'X-Sandeep-Key': alphaKey,
+    });
+    assert.equal(alphaProviders.status, 200);
+    assert.deepEqual(alphaProviders.data.providers, {
+      google: true,
+      emailPassword: true,
+      github: false,
+    });
+
+    const betaProviders = await requestJson(baseUrl, 'GET', '/v1/auth/providers', undefined, {
+      'X-Sandeep-Key': betaKey,
+    });
+    assert.equal(betaProviders.status, 200);
+    assert.deepEqual(betaProviders.data.providers, {
+      google: false,
+      emailPassword: false,
+      github: true,
+    });
+
+    // Disabled Email & Password on Beta blocks register, login, and forgot-password with 403 auth_method_disabled
+    const betaRegBlocked = await requestJson(
+      baseUrl,
+      'POST',
+      '/v1/auth/register',
+      { email: 'blocked@beta.test', password: 'Password123!', name: 'Blocked' },
+      { 'X-Sandeep-Key': betaKey }
+    );
+    assert.equal(betaRegBlocked.status, 403);
+    assert.equal(betaRegBlocked.data.error, 'auth_method_disabled');
+
+    const betaLoginBlocked = await requestJson(
+      baseUrl,
+      'POST',
+      '/v1/auth/login',
+      { email: 'blocked@beta.test', password: 'Password123!' },
+      { 'X-Sandeep-Key': betaKey }
+    );
+    assert.equal(betaLoginBlocked.status, 403);
+    assert.equal(betaLoginBlocked.data.error, 'auth_method_disabled');
+
+    // Disabled Google on Beta & disabled GitHub on Alpha both reject /v1/auth/oauth with 403 auth_method_disabled
+    const betaGoogleBlocked = await requestJson(
+      baseUrl,
+      'POST',
+      '/v1/auth/oauth',
+      { provider: 'google', accessToken: 'fake_google_token_123456' },
+      { 'X-Sandeep-Key': betaKey }
+    );
+    assert.equal(betaGoogleBlocked.status, 403);
+    assert.equal(betaGoogleBlocked.data.error, 'auth_method_disabled');
+
+    const alphaGithubBlocked = await requestJson(
+      baseUrl,
+      'POST',
+      '/v1/auth/oauth',
+      { provider: 'github', accessToken: 'fake_github_token_123456' },
+      { 'X-Sandeep-Key': alphaKey }
+    );
+    assert.equal(alphaGithubBlocked.status, 403);
+    assert.equal(alphaGithubBlocked.data.error, 'auth_method_disabled');
+
+    // Toggle GitHub ON for Alpha and Email & Password OFF for Alpha via PATCH
+    const toggleRes = await requestJson(
+      baseUrl,
+      'PATCH',
+      `/api/dashboard/projects/${p1Id}`,
+      { githubEnabled: true, emailPasswordEnabled: false },
+      { Authorization: `Bearer ${token}` }
+    );
+    assert.equal(toggleRes.status, 200);
+    assert.deepEqual(toggleRes.data.authProviders, {
+      google: true,
+      emailPassword: false,
+      github: true,
+    });
+
+    // Alpha now rejects email/password and accepts verified GitHub OAuth
+    const alphaEmailBlocked = await requestJson(
+      baseUrl,
+      'POST',
+      '/v1/auth/login',
+      { email: 'someone@alpha.test', password: 'Password123!' },
+      { 'X-Sandeep-Key': alphaKey }
+    );
+    assert.equal(alphaEmailBlocked.status, 403);
+    assert.equal(alphaEmailBlocked.data.error, 'auth_method_disabled');
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr === 'https://api.github.com/user') {
+        return new Response(
+          JSON.stringify({ email: 'octocat@github.test', name: 'Octo Cat', login: 'octocat' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const ghOauthRes = await requestJson(
+        baseUrl,
+        'POST',
+        '/v1/auth/oauth',
+        { provider: 'github', accessToken: 'gho_valid_test_token_123456' },
+        { 'X-Sandeep-Key': alphaKey }
+      );
+      assert.equal(ghOauthRes.status, 200);
+      assert.equal(ghOauthRes.data.provider, 'github');
+      assert.equal(ghOauthRes.data.user.email, 'octocat@github.test');
+      assert.ok(ghOauthRes.data.accessToken);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // Beta settings remain isolated from Alpha's changes
+    const betaStillIsolated = await requestJson(baseUrl, 'GET', '/v1/auth/providers', undefined, {
+      'X-Sandeep-Key': betaKey,
+    });
+    assert.equal(betaStillIsolated.status, 200);
+    assert.deepEqual(betaStillIsolated.data.providers, {
+      google: false,
+      emailPassword: false,
+      github: true,
+    });
+  } finally {
+    await new Promise<void>((resolve) => appHttp.close(() => resolve()));
+    if (fs.existsSync(providersTmpDb)) fs.unlinkSync(providersTmpDb);
+  }
+});

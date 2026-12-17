@@ -51,6 +51,9 @@ export interface ProjectSummary {
   public_client_id: string;
   session_ttl_seconds: number;
   require_email_verification: number;
+  google_enabled: number;
+  email_password_enabled: number;
+  github_enabled: number;
   user_count: number;
   active_keys: number;
   created_at: string;

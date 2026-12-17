@@ -224,9 +224,16 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
   // Forms
   const [newProjName, setNewProjName] = useState('');
   const [newProjEnv, setNewProjEnv] = useState<'development' | 'staging' | 'production'>('production');
+  const [newProjGoogle, setNewProjGoogle] = useState(true);
+  const [newProjEmailPassword, setNewProjEmailPassword] = useState(true);
+  const [newProjGithub, setNewProjGithub] = useState(false);
   const [editDomains, setEditDomains] = useState('');
   const [editRedirects, setEditRedirects] = useState('');
   const [editProjName, setEditProjName] = useState('');
+  const [editGoogleEnabled, setEditGoogleEnabled] = useState(true);
+  const [editEmailPasswordEnabled, setEditEmailPasswordEnabled] = useState(true);
+  const [editGithubEnabled, setEditGithubEnabled] = useState(false);
+  const [togglingProviderKey, setTogglingProviderKey] = useState<string | null>(null);
   const [newKeyName, setNewKeyName] = useState('');
   const [newKeyPerms, setNewKeyPerms] = useState<string[]>(['auth:read', 'auth:write', 'projects:read', 'analytics:read']);
   const [newHookUrl, setNewHookUrl] = useState('');
@@ -292,6 +299,9 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
         setEditProjName(first.name);
         setEditDomains(safeParseList(first.allowed_domains_json).join(', '));
         setEditRedirects(safeParseList(first.redirect_urls_json).join(', '));
+        setEditGoogleEnabled(first.google_enabled !== 0);
+        setEditEmailPasswordEnabled(first.email_password_enabled !== 0);
+        setEditGithubEnabled(first.github_enabled === 1);
       }
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'Failed to load dashboard.');
@@ -309,6 +319,9 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
     setEditProjName(selectedProject.name);
     setEditDomains(safeParseList(selectedProject.allowed_domains_json).join(', '));
     setEditRedirects(safeParseList(selectedProject.redirect_urls_json).join(', '));
+    setEditGoogleEnabled(selectedProject.google_enabled !== 0);
+    setEditEmailPasswordEnabled(selectedProject.email_password_enabled !== 0);
+    setEditGithubEnabled(selectedProject.github_enabled === 1);
   }, [selectedProject]);
 
   const loadProjectScopedData = useCallback(async () => {
@@ -622,7 +635,13 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
       const res = await apiRequest<{ project: ProjectSummary }>('/api/dashboard/projects', {
         method: 'POST',
         token: accessToken,
-        body: { name: newProjName, environment: newProjEnv },
+        body: {
+          name: newProjName,
+          environment: newProjEnv,
+          googleEnabled: newProjGoogle,
+          emailPasswordEnabled: newProjEmailPassword,
+          githubEnabled: newProjGithub,
+        },
       });
       setNewProjName('');
       await loadOverviewAndProjects();
@@ -644,12 +663,59 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
           name: editProjName,
           allowedDomains: editDomains.split(',').map((s) => s.trim()).filter(Boolean),
           redirectUrls: editRedirects.split(',').map((s) => s.trim()).filter(Boolean),
+          googleEnabled: editGoogleEnabled,
+          emailPasswordEnabled: editEmailPasswordEnabled,
+          githubEnabled: editGithubEnabled,
         },
       });
       await loadOverviewAndProjects();
       flash('ok', 'Project settings saved.');
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'Failed to update project.');
+    }
+  };
+
+  const handleToggleProjectProvider = async (
+    proj: ProjectSummary,
+    provider: 'google' | 'emailPassword' | 'github',
+    nextEnabled: boolean
+  ) => {
+    const busyKey = `${proj.id}:${provider}`;
+    setTogglingProviderKey(busyKey);
+    const body =
+      provider === 'google'
+        ? { googleEnabled: nextEnabled }
+        : provider === 'emailPassword'
+          ? { emailPasswordEnabled: nextEnabled }
+          : { githubEnabled: nextEnabled };
+    const colName =
+      provider === 'google'
+        ? 'google_enabled'
+        : provider === 'emailPassword'
+          ? 'email_password_enabled'
+          : 'github_enabled';
+    const label =
+      provider === 'google' ? 'Google Sign-In' : provider === 'emailPassword' ? 'Email & Password' : 'GitHub Sign-In';
+
+    try {
+      await apiRequest(`/api/dashboard/projects/${proj.id}`, {
+        method: 'PATCH',
+        token: accessToken,
+        body,
+      });
+      setProjects((prev) =>
+        prev.map((item) => (item.id === proj.id ? { ...item, [colName]: nextEnabled ? 1 : 0 } : item))
+      );
+      if (selectedProjectId === proj.id) {
+        if (provider === 'google') setEditGoogleEnabled(nextEnabled);
+        else if (provider === 'emailPassword') setEditEmailPasswordEnabled(nextEnabled);
+        else setEditGithubEnabled(nextEnabled);
+      }
+      flash('ok', `${label} ${nextEnabled ? 'enabled' : 'disabled'} for ${proj.name}.`);
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : `Failed to update ${label}.`);
+    } finally {
+      setTogglingProviderKey(null);
     }
   };
 
@@ -724,13 +790,18 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
     }
   };
 
-  const runPlaygroundStep = async (step: 'register' | 'verify' | 'login' | 'me' | 'logout') => {
+  const runPlaygroundStep = async (step: 'providers' | 'register' | 'verify' | 'login' | 'me' | 'logout') => {
     if (!pgApiKey.trim()) {
       return setPgLog('Provide a project secret key (sa_live_...) first.');
     }
     try {
       let data: any;
-      if (step === 'register') {
+      if (step === 'providers') {
+        data = await apiRequest('/v1/auth/providers', {
+          method: 'GET',
+          headers: { 'X-Sandeep-Key': pgApiKey.trim() },
+        });
+      } else if (step === 'register') {
         data = await apiRequest('/v1/auth/register', {
           method: 'POST',
           headers: { 'X-Sandeep-Key': pgApiKey.trim() },
@@ -1082,6 +1153,70 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                     <option value="development">Development</option>
                   </select>
                 </div>
+
+                <div className="space-y-2">
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Sign-In Methods (ON / OFF)
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {[
+                      {
+                        id: 'google',
+                        label: 'Google Sign-In',
+                        checked: newProjGoogle,
+                        onToggle: () => setNewProjGoogle((v) => !v),
+                      },
+                      {
+                        id: 'emailPassword',
+                        label: 'Email & Password',
+                        checked: newProjEmailPassword,
+                        onToggle: () => setNewProjEmailPassword((v) => !v),
+                      },
+                      {
+                        id: 'github',
+                        label: 'GitHub',
+                        checked: newProjGithub,
+                        onToggle: () => setNewProjGithub((v) => !v),
+                      },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="switch"
+                        aria-checked={opt.checked}
+                        onClick={opt.onToggle}
+                        className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors cursor-pointer ${
+                          opt.checked
+                            ? 'border-blue-500/40 bg-blue-500/10 text-slate-900 dark:text-white'
+                            : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        <span className="text-xs font-semibold">{opt.label}</span>
+                        <span className="inline-flex items-center gap-2 shrink-0">
+                          <span
+                            className={`text-[11px] font-bold uppercase ${
+                              opt.checked ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+                            }`}
+                          >
+                            {opt.checked ? 'ON' : 'OFF'}
+                          </span>
+                          <span
+                            className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                              opt.checked ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                                opt.checked ? 'translate-x-4.5' : 'translate-x-1'
+                              }`}
+                            />
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <button
                   type="submit"
                   className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 cursor-pointer"
@@ -1089,6 +1224,138 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                   Create Project
                 </button>
               </form>
+
+              {/* All Projects — Per-Project Authentication Methods */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-base font-bold">All Projects — Sign-In Providers</h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Turn Google Sign-In, Email &amp; Password, and GitHub ON or OFF independently for every project.
+                    </p>
+                  </div>
+                  <div className="text-xs text-slate-500 tabular-nums">
+                    {projects.length} {projects.length === 1 ? 'project' : 'projects'}
+                  </div>
+                </div>
+
+                {loadingProjects ? (
+                  <div className="h-24 rounded-lg bg-slate-100 dark:bg-slate-800 animate-pulse" />
+                ) : projects.length === 0 ? (
+                  <p className="text-sm text-slate-500">
+                    No projects yet. Create your first project above to configure sign-in methods.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {projects.map((proj) => {
+                      const googleOn = proj.google_enabled !== 0;
+                      const emailOn = proj.email_password_enabled !== 0;
+                      const githubOn = proj.github_enabled === 1;
+                      const allOff = !googleOn && !emailOn && !githubOn;
+                      const isSelected = selectedProjectId === proj.id;
+                      const items: Array<{
+                        key: 'google' | 'emailPassword' | 'github';
+                        label: string;
+                        enabled: boolean;
+                      }> = [
+                        { key: 'google', label: 'Google Sign-In', enabled: googleOn },
+                        { key: 'emailPassword', label: 'Email & Password', enabled: emailOn },
+                        { key: 'github', label: 'GitHub', enabled: githubOn },
+                      ];
+                      return (
+                        <div
+                          key={proj.id}
+                          className={`rounded-xl border p-4 space-y-3 transition-colors ${
+                            isSelected
+                              ? 'border-blue-500/50 bg-blue-500/5'
+                              : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                                  {proj.name}
+                                </span>
+                                <span className="rounded bg-slate-200 dark:bg-slate-800 px-2 py-0.5 text-[11px] font-medium capitalize text-slate-700 dark:text-slate-300">
+                                  {proj.environment}
+                                </span>
+                                <span className="text-[11px] text-slate-500 tabular-nums">
+                                  {proj.user_count} users · {proj.active_keys} keys
+                                </span>
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-500 truncate mt-0.5">
+                                Client ID: {proj.public_client_id}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedProjectId(proj.id)}
+                              className={`rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                                isSelected
+                                  ? 'border-blue-600 bg-blue-600 text-white'
+                                  : 'border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              {isSelected ? 'Editing Settings' : 'Configure Settings'}
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            {items.map((item) => {
+                              const isBusy = togglingProviderKey === `${proj.id}:${item.key}`;
+                              return (
+                                <button
+                                  key={item.key}
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={item.enabled}
+                                  aria-label={`${item.label} for ${proj.name}`}
+                                  disabled={isBusy}
+                                  onClick={() => handleToggleProjectProvider(proj, item.key, !item.enabled)}
+                                  className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors cursor-pointer disabled:opacity-60 ${
+                                    item.enabled
+                                      ? 'border-emerald-500/30 bg-emerald-500/5 text-slate-900 dark:text-white'
+                                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400'
+                                  }`}
+                                >
+                                  <span className="text-xs font-semibold">{item.label}</span>
+                                  <span className="inline-flex items-center gap-2 shrink-0">
+                                    <span
+                                      className={`text-[11px] font-bold uppercase ${
+                                        item.enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+                                      }`}
+                                    >
+                                      {isBusy ? '...' : item.enabled ? 'ON' : 'OFF'}
+                                    </span>
+                                    <span
+                                      className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                                        item.enabled ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
+                                      }`}
+                                    >
+                                      <span
+                                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                                          item.enabled ? 'translate-x-4.5' : 'translate-x-1'
+                                        }`}
+                                      />
+                                    </span>
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {allOff && (
+                            <div className="text-xs text-amber-600 dark:text-amber-400">
+                              All sign-in methods are turned OFF for this project. Enable at least one method for end-user sign-in.
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
 
               {selectedProject && (
                 <form
@@ -1163,6 +1430,68 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                       className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono"
                     />
                   </div>
+
+                  <div className="space-y-2 pt-1">
+                    <div className="text-xs font-medium text-slate-500">Authentication Providers for {selectedProject.name}</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      {[
+                        {
+                          id: 'google',
+                          label: 'Google Sign-In',
+                          checked: editGoogleEnabled,
+                          onToggle: () => setEditGoogleEnabled((v) => !v),
+                        },
+                        {
+                          id: 'emailPassword',
+                          label: 'Email & Password',
+                          checked: editEmailPasswordEnabled,
+                          onToggle: () => setEditEmailPasswordEnabled((v) => !v),
+                        },
+                        {
+                          id: 'github',
+                          label: 'GitHub',
+                          checked: editGithubEnabled,
+                          onToggle: () => setEditGithubEnabled((v) => !v),
+                        },
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="switch"
+                          aria-checked={opt.checked}
+                          onClick={opt.onToggle}
+                          className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors cursor-pointer ${
+                            opt.checked
+                              ? 'border-emerald-500/30 bg-emerald-500/5 text-slate-900 dark:text-white'
+                              : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          <span className="text-xs font-semibold">{opt.label}</span>
+                          <span className="inline-flex items-center gap-2 shrink-0">
+                            <span
+                              className={`text-[11px] font-bold uppercase ${
+                                opt.checked ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+                              }`}
+                            >
+                              {opt.checked ? 'ON' : 'OFF'}
+                            </span>
+                            <span
+                              className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                                opt.checked ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
+                              }`}
+                            >
+                              <span
+                                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                                  opt.checked ? 'translate-x-4.5' : 'translate-x-1'
+                                }`}
+                              />
+                            </span>
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <button
                     type="submit"
                     className="rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-4 py-2 text-sm font-semibold cursor-pointer"
@@ -1356,6 +1685,7 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                     <tr>
                       <th className="p-4">Email</th>
                       <th className="p-4">Name</th>
+                      <th className="p-4">Provider</th>
                       <th className="p-4">Verified</th>
                       <th className="p-4">Status</th>
                       <th className="p-4 text-right">Actions</th>
@@ -1364,7 +1694,7 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                     {projectUsers.length === 0 && (
                       <tr>
-                        <td colSpan={5} className="p-6 text-center text-slate-500">
+                        <td colSpan={6} className="p-6 text-center text-slate-500">
                           No end-users registered in this project yet. Use SDK Playground to register one.
                         </td>
                       </tr>
@@ -1373,6 +1703,7 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                       <tr key={u.id}>
                         <td className="p-4 font-mono text-xs">{u.email}</td>
                         <td className="p-4">{u.name}</td>
+                        <td className="p-4 text-xs capitalize">{u.auth_provider || 'password'}</td>
                         <td className="p-4 text-xs">{u.email_verified ? 'Verified' : 'Pending'}</td>
                         <td className="p-4 text-xs capitalize">{u.status}</td>
                         <td className="p-4 text-right space-x-3">
@@ -1738,11 +2069,35 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
           {/* SDK PLAYGROUND TAB */}
           {tab === 'playground' && (
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
-              <div>
-                <h2 className="font-display text-base font-bold">Live /v1 Authentication API Playground</h2>
-                <p className="text-xs text-slate-500 mt-1">
-                  Execute real /v1/auth/* calls against your project API key. Every request updates project users, sessions, and analytics.
-                </p>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-base font-bold">Live /v1 Authentication API Playground</h2>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Execute real /v1/auth/* calls against your project API key. Disabled sign-in methods automatically return 403 auth_method_disabled.
+                  </p>
+                </div>
+                {selectedProject && (
+                  <div className="text-xs text-slate-500 flex flex-wrap items-center gap-3">
+                    <span>
+                      Google:{' '}
+                      <strong className={selectedProject.google_enabled !== 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}>
+                        {selectedProject.google_enabled !== 0 ? 'ON' : 'OFF'}
+                      </strong>
+                    </span>
+                    <span>
+                      Email/Pass:{' '}
+                      <strong className={selectedProject.email_password_enabled !== 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}>
+                        {selectedProject.email_password_enabled !== 0 ? 'ON' : 'OFF'}
+                      </strong>
+                    </span>
+                    <span>
+                      GitHub:{' '}
+                      <strong className={selectedProject.github_enabled === 1 ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}>
+                        {selectedProject.github_enabled === 1 ? 'ON' : 'OFF'}
+                      </strong>
+                    </span>
+                  </div>
+                )}
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <input
@@ -1778,6 +2133,9 @@ export const DeveloperDashboard: React.FC<DeveloperDashboardProps> = ({
                 />
               </div>
               <div className="flex flex-wrap gap-2">
+                <button type="button" onClick={() => runPlaygroundStep('providers')} className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs font-semibold cursor-pointer">
+                  0. /v1/auth/providers
+                </button>
                 <button type="button" onClick={() => runPlaygroundStep('register')} className="rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white cursor-pointer">
                   1. /v1/auth/register
                 </button>

@@ -398,6 +398,16 @@ const MIGRATIONS: Migration[] = [
          '["1-Hour Full Golden Prime Access","50 Projects","250,000 Monthly Active Users","3M API Requests/mo","20 GB Private File Vault","Auto-expires after 1 hour"]');`,
     ],
   },
+  {
+    version: '007_project_auth_providers',
+    name: 'Add per-project Google Sign-In, Email & Password, and GitHub toggle columns plus end-user auth_provider',
+    statements: [
+      `ALTER TABLE project_credentials ADD COLUMN google_enabled INTEGER NOT NULL DEFAULT 1;`,
+      `ALTER TABLE project_credentials ADD COLUMN email_password_enabled INTEGER NOT NULL DEFAULT 1;`,
+      `ALTER TABLE project_credentials ADD COLUMN github_enabled INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE project_users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'password';`,
+    ],
+  },
 ];
 
 export async function runMigrations(db: Client): Promise<{ applied: string[] }> {

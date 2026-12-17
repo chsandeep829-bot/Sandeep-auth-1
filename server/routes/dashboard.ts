@@ -131,6 +131,9 @@ export function createDashboardRouter(db: Client): Router {
     const projects = await queryAll(
       db,
       `SELECT p.*, pc.public_client_id, pc.session_ttl_seconds, pc.require_email_verification,
+              COALESCE(pc.google_enabled, 1) as google_enabled,
+              COALESCE(pc.email_password_enabled, 1) as email_password_enabled,
+              COALESCE(pc.github_enabled, 0) as github_enabled,
               (SELECT COUNT(*) FROM project_users pu WHERE pu.project_id = p.id) as user_count,
               (SELECT COUNT(*) FROM api_keys ak WHERE ak.project_id = p.id AND ak.status = 'active') as active_keys
        FROM projects p
@@ -148,6 +151,9 @@ export function createDashboardRouter(db: Client): Router {
       environment: z.enum(['development', 'staging', 'production']).default('production'),
       allowedDomains: z.array(z.string().max(200)).max(20).optional(),
       redirectUrls: z.array(z.string().url().max(300)).max(20).optional(),
+      googleEnabled: z.boolean().optional(),
+      emailPasswordEnabled: z.boolean().optional(),
+      githubEnabled: z.boolean().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -177,6 +183,9 @@ export function createDashboardRouter(db: Client): Router {
     const slug = `${slugify(parsed.data.name)}-${projectId.slice(-6)}`;
     const clientId = `sa_client_${generateOpaqueToken(12)}`;
     const now = new Date().toISOString();
+    const googleEnabled = parsed.data.googleEnabled ?? true;
+    const emailPasswordEnabled = parsed.data.emailPasswordEnabled ?? true;
+    const githubEnabled = parsed.data.githubEnabled ?? false;
 
     await withTransaction(db, async (tx) => {
       await executeSql(
@@ -198,8 +207,9 @@ export function createDashboardRouter(db: Client): Router {
 
       await executeSql(
         tx,
-        `INSERT INTO project_credentials (project_id, public_client_id, updated_at) VALUES (?, ?, ?)`,
-        [projectId, clientId, now]
+        `INSERT INTO project_credentials (project_id, public_client_id, google_enabled, email_password_enabled, github_enabled, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [projectId, clientId, googleEnabled ? 1 : 0, emailPasswordEnabled ? 1 : 0, githubEnabled ? 1 : 0, now]
       );
     });
 
@@ -211,7 +221,13 @@ export function createDashboardRouter(db: Client): Router {
       resourceType: 'project',
       resourceId: projectId,
       ipAddress: getClientIp(req),
-      metadata: { name: parsed.data.name.trim(), environment: parsed.data.environment },
+      metadata: {
+        name: parsed.data.name.trim(),
+        environment: parsed.data.environment,
+        googleEnabled,
+        emailPasswordEnabled,
+        githubEnabled,
+      },
     });
 
     return res.status(201).json({
@@ -221,6 +237,9 @@ export function createDashboardRouter(db: Client): Router {
         slug,
         environment: parsed.data.environment,
         public_client_id: clientId,
+        google_enabled: googleEnabled ? 1 : 0,
+        email_password_enabled: emailPasswordEnabled ? 1 : 0,
+        github_enabled: githubEnabled ? 1 : 0,
         status: 'active',
       },
     });
@@ -239,6 +258,9 @@ export function createDashboardRouter(db: Client): Router {
       redirectUrls: z.array(z.string().max(300)).max(25).optional(),
       sessionTtlSeconds: z.number().int().min(300).max(86400).optional(),
       requireEmailVerification: z.boolean().optional(),
+      googleEnabled: z.boolean().optional(),
+      emailPasswordEnabled: z.boolean().optional(),
+      githubEnabled: z.boolean().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -246,6 +268,13 @@ export function createDashboardRouter(db: Client): Router {
     }
 
     const now = new Date().toISOString();
+    const hasCredentialUpdates =
+      parsed.data.sessionTtlSeconds !== undefined ||
+      parsed.data.requireEmailVerification !== undefined ||
+      parsed.data.googleEnabled !== undefined ||
+      parsed.data.emailPasswordEnabled !== undefined ||
+      parsed.data.githubEnabled !== undefined;
+
     await withTransaction(db, async (tx) => {
       await executeSql(
         tx,
@@ -269,23 +298,54 @@ export function createDashboardRouter(db: Client): Router {
         ]
       );
 
-      if (parsed.data.sessionTtlSeconds !== undefined || parsed.data.requireEmailVerification !== undefined) {
+      if (hasCredentialUpdates) {
+        const existingCreds = await queryOne<{ project_id: string }>(
+          tx,
+          `SELECT project_id FROM project_credentials WHERE project_id = ?`,
+          [project.id]
+        );
+        if (!existingCreds) {
+          await executeSql(
+            tx,
+            `INSERT INTO project_credentials (project_id, public_client_id, updated_at) VALUES (?, ?, ?)`,
+            [project.id, `sa_client_${generateOpaqueToken(12)}`, now]
+          );
+        }
         await executeSql(
           tx,
           `UPDATE project_credentials SET
             session_ttl_seconds = COALESCE(?, session_ttl_seconds),
             require_email_verification = COALESCE(?, require_email_verification),
+            google_enabled = COALESCE(?, google_enabled),
+            email_password_enabled = COALESCE(?, email_password_enabled),
+            github_enabled = COALESCE(?, github_enabled),
             updated_at = ?
            WHERE project_id = ?`,
           [
             parsed.data.sessionTtlSeconds ?? null,
             parsed.data.requireEmailVerification === undefined ? null : parsed.data.requireEmailVerification ? 1 : 0,
+            parsed.data.googleEnabled === undefined ? null : parsed.data.googleEnabled ? 1 : 0,
+            parsed.data.emailPasswordEnabled === undefined ? null : parsed.data.emailPasswordEnabled ? 1 : 0,
+            parsed.data.githubEnabled === undefined ? null : parsed.data.githubEnabled ? 1 : 0,
             now,
             project.id,
           ]
         );
       }
     });
+
+    const updatedCreds = await queryOne<{
+      google_enabled: number;
+      email_password_enabled: number;
+      github_enabled: number;
+    }>(
+      db,
+      `SELECT COALESCE(google_enabled, 1) as google_enabled,
+              COALESCE(email_password_enabled, 1) as email_password_enabled,
+              COALESCE(github_enabled, 0) as github_enabled
+       FROM project_credentials WHERE project_id = ?`,
+      [project.id]
+    );
 
     await recordAuditEvent(db, {
       accountId: req.account!.id,
@@ -295,9 +355,21 @@ export function createDashboardRouter(db: Client): Router {
       resourceType: 'project',
       resourceId: project.id,
       ipAddress: getClientIp(req),
+      metadata: {
+        googleEnabled: Boolean(updatedCreds?.google_enabled ?? 1),
+        emailPasswordEnabled: Boolean(updatedCreds?.email_password_enabled ?? 1),
+        githubEnabled: Boolean(updatedCreds?.github_enabled ?? 0),
+      },
     });
 
-    return res.json({ updated: true });
+    return res.json({
+      updated: true,
+      authProviders: {
+        google: Boolean(updatedCreds?.google_enabled ?? 1),
+        emailPassword: Boolean(updatedCreds?.email_password_enabled ?? 1),
+        github: Boolean(updatedCreds?.github_enabled ?? 0),
+      },
+    });
   });
 
   router.delete('/projects/:projectId', async (req, res) => {
@@ -468,7 +540,7 @@ export function createDashboardRouter(db: Client): Router {
 
     const users = await queryAll(
       db,
-      `SELECT id, email, name, email_verified, status, role, last_login_at, created_at
+      `SELECT id, email, name, auth_provider, email_verified, status, role, last_login_at, created_at
        FROM project_users
        WHERE project_id = ? AND (LOWER(email) LIKE ? OR LOWER(name) LIKE ?)
        ${statusFilter ? 'AND status = ?' : ''}

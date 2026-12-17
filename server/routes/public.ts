@@ -82,6 +82,43 @@ export function createPublicRouter(db: Client): Router {
     return res.json({ plans });
   });
 
+  router.get('/projects/:clientId/auth-methods', async (req, res) => {
+    const clientId = String(req.params.clientId || '').trim();
+    if (!clientId) {
+      return res.status(400).json({ error: 'validation_error', message: 'Public client ID is required.' });
+    }
+    const row = await queryOne<{
+      id: string;
+      name: string;
+      environment: string;
+      status: string;
+      google_enabled: number | null;
+      email_password_enabled: number | null;
+      github_enabled: number | null;
+    }>(
+      db,
+      `SELECT p.id, p.name, p.environment, p.status,
+              pc.google_enabled, pc.email_password_enabled, pc.github_enabled
+       FROM project_credentials pc
+       JOIN projects p ON pc.project_id = p.id
+       WHERE pc.public_client_id = ? AND p.status != 'deleted'`,
+      [clientId]
+    );
+    if (!row || row.status !== 'active') {
+      return res.status(404).json({ error: 'not_found', message: 'Active project not found for client ID.' });
+    }
+    return res.json({
+      projectId: row.id,
+      name: row.name,
+      environment: row.environment,
+      providers: {
+        google: row.google_enabled !== 0,
+        emailPassword: row.email_password_enabled !== 0,
+        github: row.github_enabled === 1,
+      },
+    });
+  });
+
   router.post('/contact', contactLimiter, async (req, res) => {
     const schema = z.object({
       name: z.string().min(2).max(100),

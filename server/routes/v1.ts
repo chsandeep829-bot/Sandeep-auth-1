@@ -1,4 +1,6 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Client } from '@libsql/client';
 import { z } from 'zod';
 import { executeSql, queryAll, queryOne, withTransaction } from '../db.ts';
@@ -18,6 +20,17 @@ import { recordAuditEvent, recordAuthRequest } from '../audit.ts';
 import { dispatchTransactionalEmail } from '../email.ts';
 import { dispatchProjectWebhooks } from '../webhooks.ts';
 
+function loadFirebaseWebApiKey(): string | null {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: string };
+    return raw.apiKey || null;
+  } catch {
+    return null;
+  }
+}
+
 interface ApiKeyContext {
   keyId: string;
   projectId: string;
@@ -27,6 +40,9 @@ interface ApiKeyContext {
   redirectUrls: string[];
   sessionTtlSeconds: number;
   requireEmailVerification: boolean;
+  googleEnabled: boolean;
+  emailPasswordEnabled: boolean;
+  githubEnabled: boolean;
 }
 
 declare global {
@@ -70,10 +86,14 @@ export function createV1Router(db: Client): Router {
       redirect_urls_json: string;
       session_ttl_seconds: number | null;
       require_email_verification: number | null;
+      google_enabled: number | null;
+      email_password_enabled: number | null;
+      github_enabled: number | null;
     }>(
       db,
       `SELECT ak.id, ak.project_id, p.owner_id, ak.permissions_json, ak.status, p.status as project_status,
-              p.allowed_domains_json, p.redirect_urls_json, pc.session_ttl_seconds, pc.require_email_verification
+              p.allowed_domains_json, p.redirect_urls_json, pc.session_ttl_seconds, pc.require_email_verification,
+              pc.google_enabled, pc.email_password_enabled, pc.github_enabled
        FROM api_keys ak
        JOIN projects p ON ak.project_id = p.id
        LEFT JOIN project_credentials pc ON p.id = pc.project_id
@@ -137,6 +157,9 @@ export function createV1Router(db: Client): Router {
       redirectUrls,
       sessionTtlSeconds: row.session_ttl_seconds || 3600,
       requireEmailVerification: row.require_email_verification !== 0,
+      googleEnabled: row.google_enabled !== 0,
+      emailPasswordEnabled: row.email_password_enabled !== 0,
+      githubEnabled: row.github_enabled === 1,
     };
 
     const now = new Date().toISOString();
@@ -180,8 +203,29 @@ export function createV1Router(db: Client): Router {
     return ctx.redirectUrls.some((allowed) => url.startsWith(allowed));
   }
 
+  // GET /v1/auth/providers — returns enabled authentication providers for this project
+  router.get('/auth/providers', requirePerm('auth:read'), async (req, res) => {
+    const ctx = req.apiKeyCtx!;
+    return res.json({
+      projectId: ctx.projectId,
+      providers: {
+        google: ctx.googleEnabled,
+        emailPassword: ctx.emailPasswordEnabled,
+        github: ctx.githubEnabled,
+      },
+      requireEmailVerification: ctx.requireEmailVerification,
+    });
+  });
+
   // POST /v1/auth/register
   router.post('/auth/register', requirePerm('auth:write'), async (req, res) => {
+    const ctx = req.apiKeyCtx!;
+    if (!ctx.emailPasswordEnabled) {
+      return res.status(403).json({
+        error: 'auth_method_disabled',
+        message: 'Email and password sign-in is disabled for this project.',
+      });
+    }
     const schema = z.object({
       email: z.string().email().max(254),
       password: z.string().min(8).max(128),
@@ -193,7 +237,6 @@ export function createV1Router(db: Client): Router {
     if (!parsed.success) {
       return res.status(400).json({ error: 'validation_error', message: parsed.error.issues[0]?.message || 'Invalid payload' });
     }
-    const ctx = req.apiKeyCtx!;
     if (!validateRedirectUrl(ctx, parsed.data.redirectUrl)) {
       return res.status(400).json({ error: 'invalid_redirect_url', message: 'Redirect URL is not allowlisted for this project.' });
     }
@@ -297,12 +340,18 @@ export function createV1Router(db: Client): Router {
 
   // POST /v1/auth/login
   router.post('/auth/login', requirePerm('auth:write'), async (req, res) => {
+    const ctx = req.apiKeyCtx!;
+    if (!ctx.emailPasswordEnabled) {
+      return res.status(403).json({
+        error: 'auth_method_disabled',
+        message: 'Email and password sign-in is disabled for this project.',
+      });
+    }
     const schema = z.object({ email: z.string().email(), password: z.string().min(1) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'validation_error', message: 'Valid email and password required.' });
     }
-    const ctx = req.apiKeyCtx!;
     const email = parsed.data.email.trim().toLowerCase();
 
     const user = await queryOne<{
@@ -377,6 +426,247 @@ export function createV1Router(db: Client): Router {
     });
   });
 
+  // POST /v1/auth/oauth — verifies Google or GitHub OAuth token when that provider is enabled on the project
+  router.post('/auth/oauth', requirePerm('auth:write'), async (req, res) => {
+    const ctx = req.apiKeyCtx!;
+    const schema = z
+      .object({
+        provider: z.enum(['google', 'github']),
+        accessToken: z.string().min(10).optional(),
+        idToken: z.string().min(10).optional(),
+        firebaseIdToken: z.string().min(10).optional(),
+      })
+      .refine((d) => Boolean(d.accessToken || d.idToken || d.firebaseIdToken), {
+        message: 'OAuth accessToken or idToken is required.',
+      });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'validation_error', message: parsed.error.issues[0]?.message || 'Invalid OAuth payload.' });
+    }
+
+    const { provider } = parsed.data;
+    if (provider === 'google' && !ctx.googleEnabled) {
+      return res.status(403).json({
+        error: 'auth_method_disabled',
+        message: 'Google Sign-In is disabled for this project.',
+      });
+    }
+    if (provider === 'github' && !ctx.githubEnabled) {
+      return res.status(403).json({
+        error: 'auth_method_disabled',
+        message: 'GitHub Sign-In is disabled for this project.',
+      });
+    }
+
+    let profileEmail = '';
+    let profileName = '';
+    let profileEmailVerified = false;
+
+    try {
+      if (provider === 'google') {
+        if (parsed.data.accessToken) {
+          const resp = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: `Bearer ${parsed.data.accessToken}` },
+          });
+          if (!resp.ok) {
+            return res.status(401).json({ error: 'invalid_oauth_token', message: 'Failed to verify Google access token.' });
+          }
+          const info = (await resp.json()) as { email?: string; email_verified?: boolean; name?: string };
+          profileEmail = info.email || '';
+          profileName = info.name || '';
+          profileEmailVerified = Boolean(info.email_verified);
+        } else if (parsed.data.idToken) {
+          const resp = await fetch(
+            `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(parsed.data.idToken)}`
+          );
+          if (!resp.ok) {
+            return res.status(401).json({ error: 'invalid_oauth_token', message: 'Failed to verify Google ID token.' });
+          }
+          const info = (await resp.json()) as { email?: string; email_verified?: boolean | string; name?: string };
+          profileEmail = info.email || '';
+          profileName = info.name || '';
+          profileEmailVerified = info.email_verified === true || info.email_verified === 'true';
+        } else if (parsed.data.firebaseIdToken) {
+          const firebaseApiKey = loadFirebaseWebApiKey();
+          if (!firebaseApiKey) {
+            return res.status(503).json({ error: 'oauth_unavailable', message: 'Firebase configuration missing.' });
+          }
+          const resp = await fetch(
+            `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ idToken: parsed.data.firebaseIdToken }),
+            }
+          );
+          if (!resp.ok) {
+            return res.status(401).json({ error: 'invalid_oauth_token', message: 'Failed to verify Firebase Google token.' });
+          }
+          const lookup = (await resp.json()) as {
+            users?: Array<{ email?: string; emailVerified?: boolean; displayName?: string }>;
+          };
+          const u = lookup.users?.[0];
+          profileEmail = u?.email || '';
+          profileName = u?.displayName || '';
+          profileEmailVerified = Boolean(u?.emailVerified);
+        }
+      } else {
+        if (!parsed.data.accessToken) {
+          return res.status(400).json({ error: 'validation_error', message: 'GitHub accessToken is required.' });
+        }
+        const ghResp = await fetch('https://api.github.com/user', {
+          headers: {
+            Authorization: `Bearer ${parsed.data.accessToken}`,
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'Sandeep-Auth',
+          },
+        });
+        if (!ghResp.ok) {
+          return res.status(401).json({ error: 'invalid_oauth_token', message: 'Failed to verify GitHub access token.' });
+        }
+        const ghUser = (await ghResp.json()) as { email?: string | null; name?: string | null; login?: string };
+        profileName = ghUser.name || ghUser.login || '';
+        if (ghUser.email) {
+          profileEmail = ghUser.email;
+          profileEmailVerified = true;
+        } else {
+          const emailsResp = await fetch('https://api.github.com/user/emails', {
+            headers: {
+              Authorization: `Bearer ${parsed.data.accessToken}`,
+              Accept: 'application/vnd.github+json',
+              'User-Agent': 'Sandeep-Auth',
+            },
+          });
+          if (emailsResp.ok) {
+            const emails = (await emailsResp.json()) as Array<{ email: string; primary?: boolean; verified?: boolean }>;
+            const preferred = emails.find((e) => e.primary && e.verified) || emails.find((e) => e.verified) || emails[0];
+            if (preferred?.email) {
+              profileEmail = preferred.email;
+              profileEmailVerified = Boolean(preferred.verified);
+            }
+          }
+        }
+      }
+    } catch {
+      return res.status(502).json({ error: 'oauth_verification_failed', message: `Could not reach ${provider} identity endpoint.` });
+    }
+
+    if (!profileEmail) {
+      return res.status(400).json({ error: 'missing_email', message: `${provider} account did not provide an email address.` });
+    }
+
+    const email = profileEmail.trim().toLowerCase();
+    const displayName = (profileName || email.split('@')[0]).trim();
+    const now = new Date().toISOString();
+
+    let user = await queryOne<{
+      id: string;
+      email: string;
+      name: string;
+      email_verified: number;
+      status: string;
+      role: string;
+    }>(
+      db,
+      `SELECT id, email, name, email_verified, status, role FROM project_users WHERE project_id = ? AND email = ?`,
+      [ctx.projectId, email]
+    );
+
+    let isNewUser = false;
+    if (!user) {
+      isNewUser = true;
+      const userId = generateId('usr');
+      await executeSql(
+        db,
+        `INSERT INTO project_users (id, project_id, email, name, password_hash, auth_provider, email_verified, status, role, metadata_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 'user', '{}', ?, ?)`,
+        [
+          userId,
+          ctx.projectId,
+          email,
+          displayName,
+          `!oauth:${generateOpaqueToken(16)}`,
+          provider,
+          profileEmailVerified ? 1 : 0,
+          now,
+          now,
+        ]
+      );
+      user = {
+        id: userId,
+        email,
+        name: displayName,
+        email_verified: profileEmailVerified ? 1 : 0,
+        status: 'active',
+        role: 'user',
+      };
+    }
+
+    if (user.status !== 'active') {
+      return res.status(403).json({ error: 'user_disabled', message: 'User account is disabled.' });
+    }
+
+    const sessionId = generateId('pses');
+    const accessToken = signJwt(
+      { sub: user.id, email: user.email, role: user.role, sid: sessionId, typ: 'project_user', pid: ctx.projectId },
+      ctx.sessionTtlSeconds
+    );
+    const refreshToken = generateOpaqueToken(36);
+    const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+
+    await withTransaction(db, async (tx) => {
+      await executeSql(
+        tx,
+        `INSERT INTO project_sessions (id, project_id, project_user_id, token_hash, refresh_token_hash, ip_address, user_agent, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          sessionId,
+          ctx.projectId,
+          user!.id,
+          sha256(accessToken),
+          sha256(refreshToken),
+          getClientIp(req),
+          String(req.headers['user-agent'] || 'SDK').slice(0, 200),
+          expiresAt,
+          now,
+        ]
+      );
+      await executeSql(
+        tx,
+        `UPDATE project_users SET last_login_at = ?, email_verified = CASE WHEN email_verified = 0 AND ? = 1 THEN 1 ELSE email_verified END, updated_at = ? WHERE id = ?`,
+        [now, profileEmailVerified ? 1 : 0, now, user!.id]
+      );
+    });
+
+    if (isNewUser) {
+      await dispatchProjectWebhooks(db, {
+        projectId: ctx.projectId,
+        eventType: 'user.registered',
+        data: { userId: user.id, email: user.email, name: user.name, provider },
+      });
+    }
+    await dispatchProjectWebhooks(db, {
+      projectId: ctx.projectId,
+      eventType: 'user.signed_in',
+      data: { userId: user.id, email: user.email, sessionId, provider },
+    });
+
+    return res.json({
+      accessToken,
+      refreshToken,
+      expiresIn: ctx.sessionTtlSeconds,
+      provider,
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        emailVerified: Boolean(user.email_verified || profileEmailVerified),
+        role: user.role,
+      },
+    });
+  });
+
   // POST /v1/auth/refresh
   router.post('/auth/refresh', requirePerm('auth:write'), async (req, res) => {
     const refreshToken = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken.trim() : '';
@@ -435,9 +725,15 @@ export function createV1Router(db: Client): Router {
 
   // POST /v1/auth/forgot-password
   router.post('/auth/forgot-password', requirePerm('auth:write'), async (req, res) => {
+    const ctx = req.apiKeyCtx!;
+    if (!ctx.emailPasswordEnabled) {
+      return res.status(403).json({
+        error: 'auth_method_disabled',
+        message: 'Email and password sign-in is disabled for this project.',
+      });
+    }
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     if (!email) return res.status(400).json({ error: 'validation_error', message: 'Email required.' });
-    const ctx = req.apiKeyCtx!;
     const user = await queryOne<{ id: string; name: string }>(
       db,
       `SELECT id, name FROM project_users WHERE project_id = ? AND email = ? AND status = 'active'`,
@@ -466,10 +762,16 @@ export function createV1Router(db: Client): Router {
 
   // POST /v1/auth/reset-password
   router.post('/auth/reset-password', requirePerm('auth:write'), async (req, res) => {
+    const ctx = req.apiKeyCtx!;
+    if (!ctx.emailPasswordEnabled) {
+      return res.status(403).json({
+        error: 'auth_method_disabled',
+        message: 'Email and password sign-in is disabled for this project.',
+      });
+    }
     const schema = z.object({ token: z.string().min(8), newPassword: z.string().min(8).max(128) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'validation_error', message: 'Valid token and password required.' });
-    const ctx = req.apiKeyCtx!;
     const row = await queryOne<{ id: string; project_user_id: string; expires_at: string; used_at: string | null }>(
       db,
       `SELECT id, project_user_id, expires_at, used_at FROM project_action_tokens
