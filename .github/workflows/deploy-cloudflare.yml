@@ -27,6 +27,15 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      # iconv-lite 0.4.x marks its Node stream adapters as browser-disabled.
+      # Wrangler's bundler can then emit a broken require_streams() stub.
+      # Remove only that browser mapping so Workers' nodejs_compat stream API is used.
+      - name: Prepare iconv-lite for Cloudflare Node compatibility
+        run: |
+          find node_modules -path '*/iconv-lite/package.json' -print0 | while IFS= read -r -d '' file; do
+            node -e 'const fs=require("node:fs"); const p=process.argv[1]; const j=JSON.parse(fs.readFileSync(p,"utf8")); if (j.browser) { delete j.browser; fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\\n"); }' "$file"
+          done
+
       - name: Type check
         run: bun run lint
 
